@@ -116,6 +116,15 @@ const flagList = (f: string) => f ? f.split('|').filter(Boolean) : [];
 const ts = (e: { timestamp: string }) => new Date(e.timestamp).getTime();
 const lsGet = (k: string) => { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : null; } catch { return null; } };
 const lsSet = (k: string, v: any) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* storage full or blocked */ } };
+/** Share sheet if available, else clipboard, else a prompt to copy from (plain-http pages have neither API). */
+async function shareOrCopy(title: string, text: string, url?: string): Promise<'shared' | 'copied' | 'shown'> {
+  const nav = navigator as any;
+  if (nav.share) { try { await nav.share(url ? { title, text, url } : { title, text }); return 'shared'; } catch (e: any) { if (e?.name === 'AbortError') return 'shared'; } }
+  const body = url || text;
+  if (window.isSecureContext && nav.clipboard) { try { await nav.clipboard.writeText(body); return 'copied'; } catch { /* fall through */ } }
+  try { window.prompt('Copy this:', body); } catch { /* ignore */ }
+  return 'shown';
+}
 const photoSrc = (p: string) => p.startsWith('data:') ? p : `https://drive.google.com/thumbnail?id=${encodeURIComponent(p)}&sz=w1200`;
 
 const isPeeEvent = (e: Entry) => e.type === 'pee' || (e.type === 'accident' && (e.detail === 'Pee' || e.detail === 'Both'));
@@ -1067,10 +1076,7 @@ function VetSheet({ store, dogFilter, onClose }: { store: Store; dogFilter: stri
   const [copied, setCopied] = useState(false);
   const text = vetText(dog, hours, store.entries, store.comments);
   const share = async () => {
-    try {
-      if ((navigator as any).share) await (navigator as any).share({ title: `${dog} vet report`, text });
-      else { await navigator.clipboard.writeText(text); setCopied(true); setTimeout(() => setCopied(false), 2000); }
-    } catch { /* dismissed */ }
+    if (await shareOrCopy(`${dog} vet report`, text) === 'copied') { setCopied(true); setTimeout(() => setCopied(false), 2000); }
   };
   return (
     <Sheet title="🩺 Vet report" onClose={onClose}
@@ -1473,10 +1479,7 @@ function PackScreen({ store, me, setMe, cfg, signOut, theme, setTheme, openTypes
   useEffect(() => setPeopleText(store.people.join(', ')), [store.people.join(',')]);
   const joinLink = cfg.demo ? '' : `${location.origin}${location.pathname}#join=${encodeURIComponent(btoa(JSON.stringify({ u: cfg.url, p: cfg.pin })))}`;
   const share = async () => {
-    try {
-      if ((navigator as any).share) await (navigator as any).share({ title: 'Pup Log', text: 'Tap to open our dog tracker', url: joinLink });
-      else { await navigator.clipboard.writeText(joinLink); setCopied(true); setTimeout(() => setCopied(false), 2000); }
-    } catch { /* share dismissed */ }
+    if (await shareOrCopy('Pup Log', 'Tap to open our dog tracker', joinLink) === 'copied') { setCopied(true); setTimeout(() => setCopied(false), 2000); }
   };
   const blankDog: Dog = { name: '', birthday: '', breed: '', sex: '', color: '#1f8a5b', weight_lbs: '', food: '', meal_amount: '', meals_per_day: '', potty_interval_min: '', meds: '', vet: '', notes: '', photo: '' };
   return (
