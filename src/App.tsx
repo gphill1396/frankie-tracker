@@ -279,15 +279,16 @@ class RemoteBackend implements Backend {
   }
 }
 
-const DEMO_KEY = 'pup.demo.v2';
+const DEMO_KEY = 'pup.demo.v3';
 // A demo link looks like  ...#demo  It opens sample data for this visit only and never touches
 // this phone's saved connection, so it is safe to open on a phone that is already set up.
 const isDemoLink = () => /^#demo\b/.test(location.hash);
+// Sample data uses made-up names: demo links are shared with people outside the household.
 function seedDemo(): Data {
   const blankDog = { breed: '', sex: '', weight_lbs: '', food: '', meal_amount: '', meals_per_day: '', potty_interval_min: '', meds: '', vet: '', notes: '', photo: '' };
   const dogs: Dog[] = [
-    { ...blankDog, name: 'Frankie', birthday: dayKey(new Date(Date.now() - 80 * 86400000)), breed: 'Mix', sex: 'Female', color: '#c2652a', weight_lbs: '9', food: 'Puppy kibble + wet', meal_amount: '1/4 cup', meals_per_day: '3', meds: 'NexGard:30' },
-    { ...blankDog, name: 'Foster', birthday: '', color: '#3a6fb0', food: 'Adult kibble', meal_amount: '1 cup', meals_per_day: '2', potty_interval_min: '300', meds: 'Heartgard Plus:30' },
+    { ...blankDog, name: 'Biscuit', birthday: dayKey(new Date(Date.now() - 80 * 86400000)), breed: 'Mix', sex: 'Female', color: '#c2652a', weight_lbs: '9', food: 'Puppy kibble + wet', meal_amount: '1/4 cup', meals_per_day: '3', meds: 'NexGard:30' },
+    { ...blankDog, name: 'Maple', birthday: '', color: '#3a6fb0', food: 'Adult kibble', meal_amount: '1 cup', meals_per_day: '2', potty_interval_min: '300', meds: 'Heartgard Plus:30' },
   ];
   const entries: Entry[] = [];
   const comments: Comment[] = [];
@@ -298,30 +299,30 @@ function seedDemo(): Data {
     const k = addDays(today, -i);
     const base = fromDayKey(k).getTime();
     const at = (h: number) => new Date(base + h * 3600000 + Math.floor(rnd() * 20) * 60000);
-    const push = (p: Partial<Entry>, d: Date) => { if (d.getTime() < Date.now()) { const e = blankEntry({ ...p, timestamp: d.toISOString(), logged_by: rnd() > 0.5 ? 'Grant' : 'Cass' }); entries.push(e); return e; } return null; };
-    push({ dog: 'Frankie', type: 'wake' }, at(6.3));
-    [6.5, 9, 11.5, 14, 16.5, 19, 21.5, 23].forEach(h => push({ dog: 'Frankie', type: 'pee', location: rnd() > 0.2 ? 'Yard' : 'Walk' }, at(h)));
-    [7, 12, 18].forEach(h => push({ dog: 'Frankie', type: 'meal', detail: mealName(at(h)), level: rnd() > 0.2 ? 'All' : 'Most', amount: '1/4 cup' }, at(h)));
-    [7.6, 12.7, 18.5].forEach(h => push({ dog: 'Frankie', type: 'poop', consistency: i === 4 ? 4 : rnd() > 0.75 ? 3 : 2, location: 'Yard', flags: i === 4 ? 'Mucus' : '' }, at(h)));
-    if (rnd() > 0.45 + i * -0.01) push({ dog: 'Frankie', type: 'accident', detail: rnd() > 0.8 ? 'Poop' : 'Pee', location: ROOMS[Math.floor(rnd() * 3)] }, at(10 + rnd() * 8));
-    push({ dog: 'Frankie', type: 'activity', detail: 'Play', duration_min: 15, level: ENERGY[1 + Math.floor(rnd() * 3)] }, at(15));
-    push({ dog: 'Frankie', type: 'sleep', detail: 'Nap' }, at(13));
-    push({ dog: 'Frankie', type: 'wake' }, at(14.4));
-    push({ dog: 'Frankie', type: 'water', level: 'Drink' }, at(12.2));
-    push({ dog: 'Frankie', type: 'sleep', detail: 'Night' }, at(23.2));
+    const push = (p: Partial<Entry>, d: Date) => { if (d.getTime() < Date.now()) { const e = blankEntry({ ...p, timestamp: d.toISOString(), logged_by: rnd() > 0.5 ? 'Sam' : 'Alex' }); entries.push(e); return e; } return null; };
+    push({ dog: 'Biscuit', type: 'wake' }, at(6.3));
+    [6.5, 9, 11.5, 14, 16.5, 19, 21.5, 23].forEach(h => push({ dog: 'Biscuit', type: 'pee', location: rnd() > 0.2 ? 'Yard' : 'Walk' }, at(h)));
+    [7, 12, 18].forEach(h => push({ dog: 'Biscuit', type: 'meal', detail: mealName(at(h)), level: rnd() > 0.2 ? 'All' : 'Most', amount: '1/4 cup' }, at(h)));
+    [7.6, 12.7, 18.5].forEach(h => push({ dog: 'Biscuit', type: 'poop', consistency: i === 4 ? 4 : rnd() > 0.75 ? 3 : 2, location: 'Yard', flags: i === 4 ? 'Mucus' : '' }, at(h)));
+    if (rnd() > 0.45 + i * -0.01) push({ dog: 'Biscuit', type: 'accident', detail: rnd() > 0.8 ? 'Poop' : 'Pee', location: ROOMS[Math.floor(rnd() * 3)] }, at(10 + rnd() * 8));
+    push({ dog: 'Biscuit', type: 'activity', detail: 'Play', duration_min: 15, level: ENERGY[1 + Math.floor(rnd() * 3)] }, at(15));
+    push({ dog: 'Biscuit', type: 'sleep', detail: 'Nap' }, at(13));
+    push({ dog: 'Biscuit', type: 'wake' }, at(14.4));
+    push({ dog: 'Biscuit', type: 'water', level: 'Drink' }, at(12.2));
+    push({ dog: 'Biscuit', type: 'sleep', detail: 'Night' }, at(23.2));
     if (i === 4) {
-      const v = push({ dog: 'Frankie', type: 'vomit', detail: 'Food', location: 'Inside', notes: 'Most of dinner' }, at(18.3));
-      if (v) comments.push({ id: uid(), entry_id: v.id, timestamp: new Date(ts(v) + 40 * 60000).toISOString(), author: 'Grant', text: 'Walking around normally, playing with toys' });
+      const v = push({ dog: 'Biscuit', type: 'vomit', detail: 'Food', location: 'Inside', notes: 'Most of dinner' }, at(18.3));
+      if (v) comments.push({ id: uid(), entry_id: v.id, timestamp: new Date(ts(v) + 40 * 60000).toISOString(), author: 'Sam', text: 'Walking around normally, playing with toys' });
     }
-    [7, 12.5, 17.5, 22].forEach(h => push({ dog: 'Foster', type: 'pee', location: 'Yard' }, at(h)));
-    [7.5, 18].forEach(h => push({ dog: 'Foster', type: 'meal', detail: mealName(at(h)), level: 'All', amount: '1 cup' }, at(h)));
-    push({ dog: 'Foster', type: 'poop', consistency: 2, location: 'Walk' }, at(8));
-    push({ dog: 'Foster', type: 'activity', detail: 'Walk', duration_min: 30, level: 'Medium' }, at(8));
-    if (i % 7 === 3) push({ dog: 'Frankie', type: 'weight', amount: (8 + (13 - i) * 0.15).toFixed(1) }, at(9));
+    [7, 12.5, 17.5, 22].forEach(h => push({ dog: 'Maple', type: 'pee', location: 'Yard' }, at(h)));
+    [7.5, 18].forEach(h => push({ dog: 'Maple', type: 'meal', detail: mealName(at(h)), level: 'All', amount: '1 cup' }, at(h)));
+    push({ dog: 'Maple', type: 'poop', consistency: 2, location: 'Walk' }, at(8));
+    push({ dog: 'Maple', type: 'activity', detail: 'Walk', duration_min: 30, level: 'Medium' }, at(8));
+    if (i % 7 === 3) push({ dog: 'Biscuit', type: 'weight', amount: (8 + (13 - i) * 0.15).toFixed(1) }, at(9));
   }
-  entries.push(blankEntry({ dog: 'Frankie', type: 'meds', detail: 'NexGard', timestamp: new Date(Date.now() - 5 * 86400000).toISOString(), logged_by: 'Grant' }));
-  entries.push(blankEntry({ dog: 'Frankie', type: 'care', detail: 'Nail trim', timestamp: new Date(Date.now() - 3 * 86400000).toISOString(), logged_by: 'Cass' }));
-  return { dogs, people: ['Grant', 'Cass'], entries, comments, types: [{ label: 'Bully stick', emoji: '🥩', category: 'Food' }], sheetUrl: '' };
+  entries.push(blankEntry({ dog: 'Biscuit', type: 'meds', detail: 'NexGard', timestamp: new Date(Date.now() - 5 * 86400000).toISOString(), logged_by: 'Sam' }));
+  entries.push(blankEntry({ dog: 'Biscuit', type: 'care', detail: 'Nail trim', timestamp: new Date(Date.now() - 3 * 86400000).toISOString(), logged_by: 'Alex' }));
+  return { dogs, people: ['Sam', 'Alex'], entries, comments, types: [{ label: 'Bully stick', emoji: '🥩', category: 'Food' }], sheetUrl: '' };
 }
 class DemoBackend implements Backend {
   private load(): Data { return lsGet(DEMO_KEY) || (() => { const d = seedDemo(); lsSet(DEMO_KEY, d); return d; })(); }
@@ -1611,7 +1612,7 @@ function Main({ cfg, signOut }: { cfg: Config; signOut: () => void }) {
   const setMe = (m: string) => { setMeState(m); lsSet('pup.me', m); };
   const setTheme = (t: string) => { setThemeState(t); lsSet('pup.theme', t); };
   useEffect(() => { lsSet('pup.dogFilter', dogFilter); }, [dogFilter]);
-  useEffect(() => { if (!me && store.loaded && isDemoLink() && store.people[0]) setMeState(store.people[0]); }, [me, store.loaded, store.people]);
+  useEffect(() => { if (store.loaded && isDemoLink() && store.people[0] && !store.people.includes(me)) setMeState(store.people[0]); }, [me, store.loaded, store.people]);
   useEffect(() => { if (dogFilter !== 'all' && store.dogs.length && !store.dogs.some(d => d.name === dogFilter)) setDogFilter('all'); }, [store.dogs]);
   useEffect(() => {
     if (theme === 'auto') document.documentElement.removeAttribute('data-theme');
