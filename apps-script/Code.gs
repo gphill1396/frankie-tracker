@@ -10,16 +10,22 @@
 var LOG_SHEET = 'Log';
 var DOGS_SHEET = 'Dogs';
 var SETTINGS_SHEET = 'Settings';
+var COMMENTS_SHEET = 'Comments';
+var TYPES_SHEET = 'Types';
+var PHOTO_FOLDER = 'Pup Log photos';
 
 var COLS = ['id', 'timestamp', 'dog', 'type', 'detail', 'consistency', 'location', 'amount',
-  'level', 'duration_min', 'flags', 'notes', 'logged_by', 'created_at', 'updated_at'];
+  'level', 'duration_min', 'flags', 'notes', 'logged_by', 'created_at', 'updated_at', 'photo'];
 var DATE_COLS = { timestamp: true, created_at: true, updated_at: true };
 var NUM_COLS = { consistency: true, duration_min: true };
 
 var DOG_COLS = ['name', 'birthday', 'breed', 'sex', 'color', 'weight_lbs', 'food', 'meal_amount',
-  'meals_per_day', 'potty_interval_min', 'meds', 'vet', 'notes'];
+  'meals_per_day', 'potty_interval_min', 'meds', 'vet', 'notes', 'photo'];
+var COMMENT_COLS = ['id', 'entry_id', 'timestamp', 'author', 'text'];
+var TYPE_COLS = ['label', 'emoji', 'category'];
 
-var TYPES = ['pee', 'poop', 'accident', 'meal', 'water', 'treat', 'activity', 'sleep', 'meds', 'weight', 'note'];
+var TYPES = ['pee', 'poop', 'accident', 'vomit', 'meal', 'water', 'treat', 'activity', 'sleep', 'wake',
+  'care', 'meds', 'weight', 'temp', 'hazard', 'note', 'custom'];
 
 function doGet(e) {
   var p = (e && e.parameter) || {};
@@ -51,11 +57,13 @@ function handle_(req) {
           dogs: readDogs_(ss),
           people: peopleList_(settings),
           entries: readEntries_(ss),
+          comments: readComments_(ss),
+          types: readTypes_(ss),
           sheetUrl: ss.getUrl()
         };
         break;
       case 'list':
-        result = { entries: readEntries_(ss) };
+        result = { entries: readEntries_(ss), comments: readComments_(ss) };
         break;
       case 'add':
         result = withLock_(function () { return { entries: addEntries_(ss, req.entries || []) }; });
@@ -66,11 +74,23 @@ function handle_(req) {
       case 'delete':
         result = withLock_(function () { return { deleted: deleteEntry_(ss, req.id) }; });
         break;
+      case 'addComment':
+        result = withLock_(function () { return { comment: addComment_(ss, req.comment) }; });
+        break;
+      case 'deleteComment':
+        result = withLock_(function () { return { deleted: deleteComment_(ss, req.id) }; });
+        break;
+      case 'uploadPhoto':
+        result = { id: uploadPhoto_(req.data, req.name) };
+        break;
       case 'saveDog':
         result = withLock_(function () { return { dogs: saveDog_(ss, req.dog, req.originalName) }; });
         break;
       case 'savePeople':
         result = withLock_(function () { return { people: savePeople_(ss, req.people) }; });
+        break;
+      case 'saveTypes':
+        result = withLock_(function () { return { types: saveTypes_(ss, req.types || []) }; });
         break;
       default:
         return out_({ ok: false, error: 'unknown_action' });
@@ -99,10 +119,29 @@ function withLock_(fn) {
   }
 }
 
-function sheet_(ss, name) {
+function sheet_(ss, name, header) {
   var sh = ss.getSheetByName(name);
+  if (!sh && header) {
+    sh = ss.insertSheet(name);
+    sh.getRange(1, 1, 1, header.length).setValues([header]).setFontWeight('bold');
+    sh.setFrozenRows(1);
+    sh.getRange(2, 1, sh.getMaxRows() - 1, header.length).setNumberFormat('@');
+  }
   if (!sh) throw new Error('Missing tab: ' + name);
+  if (header) ensureHeader_(sh, header);
   return sh;
+}
+
+/** Adds header columns that are missing (for example after an upgrade adds a column). */
+function ensureHeader_(sh, header) {
+  var width = Math.max(sh.getLastColumn(), 1);
+  var have = sh.getRange(1, 1, 1, width).getValues()[0].map(String);
+  for (var i = 0; i < header.length; i++) {
+    if (i >= have.length || have[i] === '') {
+      if (i >= sh.getMaxColumns()) sh.insertColumnsAfter(sh.getMaxColumns(), i - sh.getMaxColumns() + 1);
+      sh.getRange(1, i + 1).setValue(header[i]);
+    }
+  }
 }
 
 function readSettings_(ss) {
@@ -135,8 +174,14 @@ function savePeople_(ss, people) {
   return list;
 }
 
+function readRows_(sh, width) {
+  var last = sh.getLastRow();
+  if (last < 2) return [];
+  return sh.getRange(2, 1, last - 1, width).getValues();
+}
+
 function readDogs_(ss) {
-  var sh = sheet_(ss, DOGS_SHEET);
+  var sh = sheet_(ss, DOGS_SHEET, DOG_COLS);
   var last = sh.getLastRow();
   if (last < 2) return [];
   var header = sh.getRange(1, 1, 1, sh.getLastColumn()).getValues()[0].map(String);
@@ -144,14 +189,14 @@ function readDogs_(ss) {
     .filter(function (r) { return r[0] !== ''; })
     .map(function (r) {
       var d = {};
-      header.forEach(function (h, i) { d[h] = r[i]; });
+      header.forEach(function (h, i) { if (h) d[h] = r[i]; });
       return d;
     });
 }
 
 function saveDog_(ss, dog, originalName) {
   if (!dog || !dog.name) throw new Error('Dog needs a name');
-  var sh = sheet_(ss, DOGS_SHEET);
+  var sh = sheet_(ss, DOGS_SHEET, DOG_COLS);
   var row = DOG_COLS.map(function (c) { return safeText_(dog[c] == null ? '' : String(dog[c])); });
   var last = sh.getLastRow();
   var names = last >= 2 ? sh.getRange(2, 1, last - 1, 1).getValues().map(function (r) { return String(r[0]); }) : [];
@@ -175,10 +220,8 @@ function renameDogInLog_(ss, from, to) {
 }
 
 function readEntries_(ss) {
-  var sh = sheet_(ss, LOG_SHEET);
-  var last = sh.getLastRow();
-  if (last < 2) return [];
-  var rows = sh.getRange(2, 1, last - 1, COLS.length).getValues();
+  var sh = sheet_(ss, LOG_SHEET, COLS);
+  var rows = readRows_(sh, COLS.length);
   var out = [];
   for (var i = 0; i < rows.length; i++) {
     var r = rows[i];
@@ -224,24 +267,25 @@ function findRow_(sh, id) {
   return hit ? hit.getRow() : -1;
 }
 
-function addEntries_(ss, entries) {
-  var sh = sheet_(ss, LOG_SHEET);
+function appendRows_(sh, rows, width) {
   var last = sh.getLastRow();
-  var existing = {};
-  if (last >= 2) {
-    sh.getRange(2, 1, last - 1, 1).getValues().forEach(function (r) { existing[String(r[0])] = true; });
-  }
-  var fresh = entries.filter(function (e) { return e && e.id && !existing[String(e.id)]; });
-  if (!fresh.length) return [];
-  var rows = fresh.map(function (e) { return toRow_(e, null); });
   var need = last + rows.length - sh.getMaxRows();
   if (need > 0) sh.insertRowsAfter(sh.getMaxRows(), need + 200);
-  sh.getRange(last + 1, 1, rows.length, COLS.length).setValues(rows);
+  sh.getRange(last + 1, 1, rows.length, width).setValues(rows);
+}
+
+function addEntries_(ss, entries) {
+  var sh = sheet_(ss, LOG_SHEET, COLS);
+  var existing = {};
+  readRows_(sh, 1).forEach(function (r) { existing[String(r[0])] = true; });
+  var fresh = entries.filter(function (e) { return e && e.id && !existing[String(e.id)]; });
+  if (!fresh.length) return [];
+  appendRows_(sh, fresh.map(function (e) { return toRow_(e, null); }), COLS.length);
   return fresh.map(function (e) { return e.id; });
 }
 
 function updateEntry_(ss, e) {
-  var sh = sheet_(ss, LOG_SHEET);
+  var sh = sheet_(ss, LOG_SHEET, COLS);
   var row = findRow_(sh, e && e.id);
   if (row < 0) {
     addEntries_(ss, [e]);
@@ -253,11 +297,84 @@ function updateEntry_(ss, e) {
 }
 
 function deleteEntry_(ss, id) {
-  var sh = sheet_(ss, LOG_SHEET);
+  var sh = sheet_(ss, LOG_SHEET, COLS);
   var row = findRow_(sh, id);
   if (row < 0) return false;
   sh.deleteRow(row);
   return true;
+}
+
+/* ---------- comments ---------- */
+
+function readComments_(ss) {
+  var sh = sheet_(ss, COMMENTS_SHEET, COMMENT_COLS);
+  return readRows_(sh, COMMENT_COLS.length).filter(function (r) { return r[0] !== ''; }).map(function (r) {
+    return {
+      id: String(r[0]), entry_id: String(r[1]),
+      timestamp: r[2] instanceof Date ? r[2].toISOString() : String(r[2]),
+      author: String(r[3]), text: String(r[4])
+    };
+  });
+}
+
+function addComment_(ss, c) {
+  if (!c || !c.id || !c.entry_id || !c.text) throw new Error('Comment needs id, entry_id and text');
+  var sh = sheet_(ss, COMMENTS_SHEET, COMMENT_COLS);
+  if (findRow_(sh, c.id) > 0) return c;
+  var ts = new Date(c.timestamp || new Date());
+  appendRows_(sh, [[c.id, c.entry_id, ts, safeText_(c.author), safeText_(c.text)]], COMMENT_COLS.length);
+  return c;
+}
+
+function deleteComment_(ss, id) {
+  var sh = sheet_(ss, COMMENTS_SHEET, COMMENT_COLS);
+  var row = findRow_(sh, id);
+  if (row < 0) return false;
+  sh.deleteRow(row);
+  return true;
+}
+
+/* ---------- custom types ---------- */
+
+function readTypes_(ss) {
+  var sh = sheet_(ss, TYPES_SHEET, TYPE_COLS);
+  return readRows_(sh, TYPE_COLS.length).filter(function (r) { return r[0] !== ''; }).map(function (r) {
+    return { label: String(r[0]), emoji: String(r[1] || '⭐'), category: String(r[2] || 'Care') };
+  });
+}
+
+function saveTypes_(ss, types) {
+  var sh = sheet_(ss, TYPES_SHEET, TYPE_COLS);
+  var last = sh.getLastRow();
+  if (last >= 2) sh.getRange(2, 1, last - 1, TYPE_COLS.length).clearContent();
+  var rows = types.filter(function (t) { return t && t.label; }).map(function (t) {
+    return [safeText_(t.label), safeText_(t.emoji || '⭐'), safeText_(t.category || 'Care')];
+  });
+  if (rows.length) appendRows_(sh, rows, TYPE_COLS.length);
+  return readTypes_(ss);
+}
+
+/* ---------- photos ---------- */
+
+function photoFolder_() {
+  var props = PropertiesService.getScriptProperties();
+  var id = props.getProperty('PHOTO_FOLDER_ID');
+  if (id) {
+    try { return DriveApp.getFolderById(id); } catch (e) { /* folder was deleted; make a new one */ }
+  }
+  var folder = DriveApp.createFolder(PHOTO_FOLDER);
+  props.setProperty('PHOTO_FOLDER_ID', folder.getId());
+  return folder;
+}
+
+function uploadPhoto_(data, name) {
+  if (!data) throw new Error('No photo data');
+  var b64 = String(data).replace(/^data:image\/\w+;base64,/, '');
+  var blob = Utilities.newBlob(Utilities.base64Decode(b64), 'image/jpeg', name || ('photo-' + Date.now() + '.jpg'));
+  var file = photoFolder_().createFile(blob);
+  // Anyone with the exact link can view, so the app can show the picture without a Google sign-in.
+  file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+  return file.getId();
 }
 
 /** Run once from the editor to approve permissions and check the setup. */
@@ -265,5 +382,6 @@ function testSetup() {
   var ss = SpreadsheetApp.getActive();
   Logger.log('Settings PIN set: ' + Boolean(readSettings_(ss).pin));
   Logger.log('Dogs: ' + readDogs_(ss).map(function (d) { return d.name; }).join(', '));
-  Logger.log('Entries: ' + readEntries_(ss).length);
+  Logger.log('Entries: ' + readEntries_(ss).length + ', comments: ' + readComments_(ss).length);
+  Logger.log('Photo folder: ' + photoFolder_().getUrl());
 }
