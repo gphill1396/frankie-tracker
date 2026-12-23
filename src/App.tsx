@@ -280,6 +280,9 @@ class RemoteBackend implements Backend {
 }
 
 const DEMO_KEY = 'pup.demo.v2';
+// A demo link looks like  ...#demo  It opens sample data for this visit only and never touches
+// this phone's saved connection, so it is safe to open on a phone that is already set up.
+const isDemoLink = () => /^#demo\b/.test(location.hash);
 function seedDemo(): Data {
   const blankDog = { breed: '', sex: '', weight_lbs: '', food: '', meal_amount: '', meals_per_day: '', potty_interval_min: '', meds: '', vet: '', notes: '', photo: '' };
   const dogs: Dog[] = [
@@ -1608,6 +1611,7 @@ function Main({ cfg, signOut }: { cfg: Config; signOut: () => void }) {
   const setMe = (m: string) => { setMeState(m); lsSet('pup.me', m); };
   const setTheme = (t: string) => { setThemeState(t); lsSet('pup.theme', t); };
   useEffect(() => { lsSet('pup.dogFilter', dogFilter); }, [dogFilter]);
+  useEffect(() => { if (!me && store.loaded && isDemoLink() && store.people[0]) setMeState(store.people[0]); }, [me, store.loaded, store.people]);
   useEffect(() => { if (dogFilter !== 'all' && store.dogs.length && !store.dogs.some(d => d.name === dogFilter)) setDogFilter('all'); }, [store.dogs]);
   useEffect(() => {
     if (theme === 'auto') document.documentElement.removeAttribute('data-theme');
@@ -1617,7 +1621,8 @@ function Main({ cfg, signOut }: { cfg: Config; signOut: () => void }) {
   if (store.status === 'bad_pin' && !store.demo) {
     return <div className="setup"><div className="setup-card"><div className="logo">🔒</div><h1>PIN changed</h1><p className="muted">The PIN on the Settings tab no longer matches. Reconnect with the new one, or open a fresh setup link.</p><button className="btn primary wide" onClick={signOut}>Reconnect</button></div></div>;
   }
-  if (!me && store.loaded) return <WhoScreen people={store.people} onPick={setMe} />;
+  // A visitor on a demo link is not asked who they are: they get the first name for this visit, unsaved.
+  if (!me && store.loaded && !isDemoLink()) return <WhoScreen people={store.people} onPick={setMe} />;
 
   // Sleep and Woke up share one quick button that flips with the dog's state.
   const resolve = (b: Button, dog: string): Button => {
@@ -1713,7 +1718,7 @@ function Main({ cfg, signOut }: { cfg: Config; signOut: () => void }) {
 }
 
 function App() {
-  const [cfg, setCfg] = useState<Config | null>(() => lsGet('pup.config'));
+  const [cfg, setCfg] = useState<Config | null>(() => isDemoLink() ? { url: '', pin: '', demo: true } : lsGet('pup.config'));
   // A setup link looks like  ...#join=<base64 {u, p}>
   useEffect(() => {
     const m = location.hash.match(/join=([^&]+)/);
@@ -1728,6 +1733,12 @@ function App() {
   const done = (c: Config) => { lsSet('pup.config', c); setCfg(c); };
   const signOut = () => {
     if (cfg?.demo) localStorage.removeItem(DEMO_KEY);
+    if (isDemoLink()) {
+      // Leaving a demo link goes back to whatever this phone had before: its own connection, or setup.
+      history.replaceState(null, '', location.pathname + location.search);
+      setCfg(lsGet('pup.config'));
+      return;
+    }
     localStorage.removeItem('pup.config');
     setCfg(null);
   };

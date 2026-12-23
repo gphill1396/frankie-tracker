@@ -58,3 +58,5 @@ npm run build
 ```
 
 Commit the rebuilt `index.html`; GitHub Pages serves it as is. "Try it with sample data" on the setup screen runs the app on fake data stored only in your browser.
+
+To show the app to someone, send them the site address with `#demo` on the end. It opens straight into the sample data, saves nothing to the Sheet, and leaves a phone that is already connected alone ("Leave demo" on the Pack tab goes back to the real app).
