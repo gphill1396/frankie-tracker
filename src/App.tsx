@@ -223,7 +223,13 @@ function sleepState(entries: Entry[]): { asleep: boolean; since: number } | null
   const last = entries.find(e => (e.type === 'sleep' || e.type === 'wake') && ts(e) <= now + 60000);
   if (!last) return null;
   const asleep = last.type === 'sleep' && (last.duration_min === '' || ts(last) + Number(last.duration_min) * 60000 > now);
-  return { asleep, since: ts(last) };
+  if (!asleep) return { asleep, since: ts(last) };
+  // Anything logged after a nap means she's up, even if nobody tapped "Woke up".
+  // Overnight, potty trips don't count (she goes back to sleep), but food or play does.
+  const awake: EntryType[] = last.detail === 'Night' ? ['meal', 'water', 'treat', 'activity'] : ['pee', 'poop', 'accident', 'vomit', 'meal', 'water', 'treat', 'activity'];
+  const after = entries.filter(e => ts(e) > ts(last) && ts(e) <= now + 60000 && awake.includes(e.type));
+  if (after.length) return { asleep: false, since: Math.min(...after.map(ts)) };
+  return { asleep: true, since: ts(last) };
 }
 
 // ---------- images ----------
@@ -898,7 +904,7 @@ function DetailSheet({ entry, store, me, onEdit, onClose }: { entry: Entry; stor
 }
 
 // ---------- today ----------
-function StatusCard({ dog, entries }: { dog: Dog; entries: Entry[] }) {
+function StatusCard({ dog, entries, compact }: { dog: Dog; entries: Entry[]; compact?: boolean }) {
   const [, force] = useState(0);
   useEffect(() => { const iv = setInterval(() => force(x => x + 1), 30000); return () => clearInterval(iv); }, []);
   const mine = entries.filter(e => e.dog === dog.name);
@@ -923,9 +929,9 @@ function StatusCard({ dog, entries }: { dog: Dog; entries: Entry[] }) {
   const since = (e?: Entry) => e ? <><b>{fmtDur(now - ts(e))}</b><small>{fmtTime(e.timestamp)}</small></> : <><b>—</b><small>none yet</small></>;
 
   return (
-    <section className="card status" style={{ ['--dog' as any]: dogColor(dog) }}>
+    <section className={'card status' + (compact ? ' compact' : '')} style={{ ['--dog' as any]: dogColor(dog) }}>
       <header className="status-head">
-        <div className="status-name"><Avatar dog={dog} size={44} /><div><h2>{dog.name}</h2>{ageLabel(dog) && <span className="muted small">{ageLabel(dog)}</span>}</div></div>
+        <div className="status-name"><Avatar dog={dog} size={compact ? 34 : 44} /><div><h2>{dog.name}</h2>{!compact && ageLabel(dog) && <span className="muted small">{ageLabel(dog)}</span>}</div></div>
         <div className={'potty' + (overdue ? ' over' : soon ? ' soon' : '')}>
           <span className="potty-label">{!lastPee ? 'Potty timer' : overdue ? 'Potty break overdue' : 'Next potty break'}</span>
           <span className="potty-val">{!lastPee ? 'log a pee' : overdue ? `${fmtDur(-left!)} over` : `in ${fmtDur(left!)}`}</span>
@@ -938,10 +944,10 @@ function StatusCard({ dog, entries }: { dog: Dog; entries: Entry[] }) {
         <div><span className="since-k">🥣 Meal</span>{since(lastMeal)}</div>
         <div className={sleep?.asleep ? 'asleep' : ''}><span className="since-k">{sleep?.asleep ? '😴 Asleep' : '☀️ Awake'}</span>{sleep ? <><b>{fmtDur(now - sleep.since)}</b><small>since {fmtTime(new Date(sleep.since))}</small></> : <><b>—</b><small>log sleep</small></>}</div>
       </div>
-      <div className="status-foot">
-        <span>{lastAcc ? <>Accident-free for <b>{fmtDur(accFree)}</b></> : <>No accidents logged</>}</span>
-        {medsDue.map(m => <span key={m.name} className={m.due && m.due < now ? 'due' : ''}>💊 {m.name}: {m.due ? (m.due < now ? <b>due now</b> : <>due in <b>{fmtDur(m.due - now)}</b></>) : 'no dose logged'}</span>)}
-      </div>
+      {(!compact || medsDue.some(m => m.due && m.due - now < 3 * 86400000)) && <div className="status-foot">
+        {!compact && <span>{lastAcc ? <>Accident-free for <b>{fmtDur(accFree)}</b></> : <>No accidents logged</>}</span>}
+        {medsDue.filter(m => !compact || (m.due && m.due - now < 3 * 86400000)).map(m => <span key={m.name} className={m.due && m.due < now ? 'due' : ''}>💊 {m.name}: {m.due ? (m.due < now ? <b>due now</b> : <>due in <b>{fmtDur(m.due - now)}</b></>) : 'no dose logged'}</span>)}
+      </div>}
     </section>
   );
 }
@@ -995,7 +1001,7 @@ function TodayScreen({ store, dogFilter, quick, onQuick, onMore, openDetail, ope
   return (
     <div className="screen">
       {install && <InstallBanner onClose={() => { setInstall(false); lsSet('pup.installSeen', true); }} />}
-      {isToday && dogs.map(d => <StatusCard key={d.name} dog={d} entries={store.entries} />)}
+      {isToday && dogs.map(d => <StatusCard key={d.name} dog={d} entries={store.entries} compact={dogs.length > 1} />)}
       {!store.loaded && <div className="card muted">Loading…</div>}
       {store.loaded && store.dogs.length === 0 && <div className="card">No dogs yet. Add one on the Pack tab.</div>}
 
