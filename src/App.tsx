@@ -126,7 +126,7 @@ function saveCache(k: string, d: Data) {
 /** Applies this phone's change to a short list without undoing the other phone's (same rule as mergeList_ in Code.gs). */
 function mergeList<T>(current: T[], base: T[], next: T[], keyOf: (x: T) => string): T[] {
   const has = (l: T[], x: T) => l.some(y => keyOf(y) === keyOf(x));
-  return [...current.filter(x => !has(base, x) || has(next, x)), ...next.filter(x => !has(base, x) && !has(current, x))];
+  return [...next.filter(x => !has(base, x) || has(current, x)), ...current.filter(x => !has(base, x) && !has(next, x))];
 }
 const changedKeys = (a: any, b: any) => [...new Set([...Object.keys(a), ...Object.keys(b)])]
   .filter(k => !['id', '_pending', 'created_at', 'updated_at'].includes(k) && (a[k] ?? '') !== (b[k] ?? ''));
@@ -422,19 +422,29 @@ function opIds(op: Op): string[] {
 /** Rows typed into the Sheet by hand can have a blank or unreadable time. Fall back to when the row was made. */
 const usable = (es: Entry[]) => es.map(e => isNaN(ts(e)) && e.created_at ? { ...e, timestamp: e.created_at } : e).filter(e => !isNaN(ts(e)));
 
+/** The stored waiting list, minus anything that isn't a proper op (so a damaged list can't stop the app from opening). */
+const validOps = (x: any): Op[] => !Array.isArray(x) ? [] : x.filter(o => o && (
+  o.kind === 'add' ? Array.isArray(o.entries) && o.entries.every((e: any) => e?.id) : o.kind === 'update' ? o.entry?.id
+    : o.kind === 'comment' ? o.comment?.id : (o.kind === 'delete' || o.kind === 'uncomment') && o.id));
+
 const EMPTY: Data = { dogs: [], people: ['Grant', 'Cass'], entries: [], comments: [], types: [], sheetUrl: '' };
 
 function useStore(cfg: Config) {
   const key = cfg.demo ? 'demo2' : cfg.url.slice(-24);
   const backend = useMemo<Backend>(() => cfg.demo ? new DemoBackend() : new RemoteBackend(cfg.url, cfg.pin), [cfg]);
-  const [data, setData] = useState<Data>(() => ({ ...EMPTY, ...(lsGet(`pup.cache.${key}`) || {}) }));
-  const boxKey = `pup.outbox.${key}`, cacheKey = `pup.cache.${key}`, leaseKey = `pup.sending.${key}`;
-  const [outbox, setOutbox] = useState<Op[]>(() => ((lsGet(boxKey) || []) as Op[]).map((op, i) => op.oid ? op : { ...op, oid: 'old-' + i }));
+  const [data, setData] = useState<Data>(() => {
+    const d = { ...EMPTY, ...(lsGet(`pup.cache.${key}`) || {}) };
+    for (const k of ['dogs', 'people', 'entries', 'comments', 'types'] as const) if (!Array.isArray(d[k])) (d as any)[k] = EMPTY[k];
+    return d;
+  });
+  const boxKey = `pup.waiting.${key}`, oldBoxKey = `pup.outbox.${key}`, cacheKey = `pup.cache.${key}`, leaseKey = `pup.sending.${key}`;
+  const [outbox, setOutbox] = useState<Op[]>(() => validOps(lsGet(boxKey)));
   const [status, setStatus] = useState<SyncStatus>('idle');
   const [lastSync, setLastSync] = useState<number>(0);
   const [loaded, setLoaded] = useState<boolean>(() => Boolean(lsGet(cacheKey)));
   const outboxRef = useRef(outbox);
-  const boxSaved = useRef(true);   // false while the phone's storage refuses writes, so the copy in memory counts
+  const boxSaved = useRef(true);   // false while the phone's storage refuses to store the list
+  const kept = useRef(new Set<string | undefined>()); // ops that made it into storage; the rest live only in this tab
   const flushing = useRef(false);
   const changes = useRef(0);       // goes up with every change made here, so a slower, older answer can be ignored
   const asked = useRef(0);
@@ -444,8 +454,14 @@ function useStore(cfg: Config) {
   useEffect(() => { saveCache(cacheKey, data); }, [data, cacheKey]);
 
   // The waiting list lives in storage, not in this tab: every open tab adds to and sends from the same one.
-  const readBox = useCallback((): Op[] => boxSaved.current ? (lsGet(boxKey) || []) as Op[] : outboxRef.current, [boxKey]);
+  const dropped = useRef(new Set<string | undefined>()); // sent or undone here, though a full phone may still have them stored
+  const readBox = useCallback((): Op[] => {
+    const list = validOps(lsGet(boxKey)).filter(o => !dropped.current.has(o.oid));
+    return boxSaved.current ? list : [...list, ...outboxRef.current.filter(o => !kept.current.has(o.oid))];
+  }, [boxKey]);
   const writeBox = useCallback((ops: Op[]) => {
+    const ids = new Set(ops.map(o => o.oid));
+    readBox().forEach(o => { if (!ids.has(o.oid)) dropped.current.add(o.oid); });
     outboxRef.current = ops;
     boxSaved.current = lsSet(boxKey, ops);
     if (!boxSaved.current) {
@@ -453,8 +469,21 @@ function useStore(cfg: Config) {
       try { localStorage.removeItem(cacheKey); } catch { /* blocked */ }
       boxSaved.current = lsSet(boxKey, ops);
     }
+    if (boxSaved.current) kept.current = ids;
     setOutbox(ops);
-  }, [boxKey, cacheKey]);
+  }, [boxKey, cacheKey, readBox]);
+  /** Matches this tab to the stored list. What left the list was sent by another tab, so it's in the Sheet now. */
+  const catchUp = useCallback(() => {
+    // An older version of this page keeps its own list. Take over whatever it left behind.
+    const old = validOps(lsGet(oldBoxKey));
+    if (old.length) { writeBox([...readBox(), ...old.map(o => ({ ...o, oid: uid() }))]); if (boxSaved.current) { try { localStorage.removeItem(oldBoxKey); } catch { /* blocked */ } } changes.current++; }
+    const now = readBox(), left = new Set(now.map(o => o.oid));
+    const sent = outboxRef.current.filter(o => !left.has(o.oid));
+    if (!sent.length && now.length === outboxRef.current.length) return;
+    changes.current++;
+    if (sent.length) setData(d => { let l: Lists = { entries: d.entries, comments: d.comments }; sent.forEach(o => { l = applyOp(l, o, false); }); return { ...d, ...l }; });
+    if (boxSaved.current) { outboxRef.current = now; kept.current = left; setOutbox(now); } else writeBox(now);
+  }, [oldBoxKey, readBox, writeBox]);
 
   const handleErr = (e: any) => {
     const code = e?.code || 'error';
@@ -513,7 +542,7 @@ function useStore(cfg: Config) {
           entry = { ...now, ...patch };
         }
       }
-      await backend.call('update', { entry, fields: op.fields });
+      await backend.call('update', { entry, fields: op.fields, op: op.oid });
     }
     else if (op.kind === 'delete') await backend.call('delete', { id: op.id });
     else if (op.kind === 'comment') { const { _pending, ...c } = op.comment as any; await backend.call('addComment', { comment: c }); }
@@ -528,7 +557,8 @@ function useStore(cfg: Config) {
     const stuck = new Set<string>();
     try {
       for (;;) {
-        const op = readBox().find(o => !opIds(o).some(id => stuck.has(id)));
+        // Deleting something always goes through, even when an earlier change to it was refused.
+        const op = readBox().find(o => o.kind === 'delete' || o.kind === 'uncomment' ? !stuck.has('del ' + o.id) : !opIds(o).some(id => stuck.has(id)));
         if (!op) break;
         if (!await claim()) { setTimeout(() => flushRef.current(), 5000); break; }
         try { await send(op); } catch (e: any) {
@@ -536,12 +566,19 @@ function useStore(cfg: Config) {
           if (['offline', 'bad_response', 'bad_pin'].includes(code) || /lock timeout|timed out|too many times|quota/i.test(code)) throw e;
           // The Sheet refused this one. Keep it, and don't let it hold up everything logged after it.
           refused = e;
-          opIds(op).forEach(id => stuck.add(id));
+          opIds(op).forEach(id => stuck.add(op.kind === 'delete' || op.kind === 'uncomment' ? 'del ' + id : id));
           continue;
         }
         changes.current++;
         setData(d => ({ ...d, ...applyOp({ entries: d.entries, comments: d.comments }, op, false) }));
-        writeBox(readBox().filter(o => o.oid !== op.oid));
+        let rest = readBox().filter(o => o.oid !== op.oid);
+        if ((op.kind === 'delete' || op.kind === 'uncomment') && stuck.has(op.id)) {
+          // It's gone, so the refused changes to it have nothing left to do.
+          rest = rest.filter(o => o.kind === 'add' || o.kind === 'delete' || !opIds(o).includes(op.id))
+            .map(o => o.kind === 'add' ? { ...o, entries: o.entries.filter(e => e.id !== op.id) } : o).filter(o => o.kind !== 'add' || o.entries.length);
+          if (!rest.some(o => opIds(o).some(id => stuck.has(id)))) refused = null;
+        }
+        writeBox(rest);
       }
       flushing.current = false;
       release();
@@ -563,31 +600,23 @@ function useStore(cfg: Config) {
   }, [flush, readBox, writeBox]);
 
   useEffect(() => {
-    // Save the list back once: lists from before this version have no op ids yet.
-    if (readBox().some(o => !o.oid)) writeBox(outboxRef.current);
-    if (outboxRef.current.length) flush(); else refresh();
-    const tick = () => { if (document.visibilityState === 'visible') { readBox().length ? flush() : refresh(); } };
+    kept.current = new Set(outboxRef.current.map(o => o.oid));
+    catchUp();
+    if (readBox().length) flush(); else refresh();
+    const tick = () => { if (document.visibilityState === 'visible') { catchUp(); readBox().length ? flush() : refresh(); } };
     const iv = setInterval(tick, 45000);
-    const onOnline = () => flush();
+    const onOnline = () => { catchUp(); flush(); };
     // A phone can close the app the moment it's put away. Let go of the claim so reopening it can send right away.
     const onHide = () => { if (document.visibilityState !== 'visible') release(); };
-    const onStorage = (ev: StorageEvent) => {
-      if (ev.key !== boxKey) return;
-      // Another tab logged something or finished sending. What left the list is in the Sheet now.
-      const now = (lsGet(boxKey) || []) as Op[], left = new Set(now.map(o => o.oid));
-      const sent = outboxRef.current.filter(o => !left.has(o.oid));
-      changes.current++;
-      if (sent.length) setData(d => { let l: Lists = { entries: d.entries, comments: d.comments }; sent.forEach(o => { l = applyOp(l, o, false); }); return { ...d, ...l }; });
-      outboxRef.current = now;
-      setOutbox(now);
-    };
+    const onStorage = (ev: StorageEvent) => { if (ev.key === boxKey) catchUp(); };
+    window.addEventListener('pageshow', tick);
     document.addEventListener('visibilitychange', tick);
     document.addEventListener('visibilitychange', onHide);
     window.addEventListener('pagehide', release);
     window.addEventListener('online', onOnline);
     window.addEventListener('storage', onStorage);
-    return () => { clearInterval(iv); document.removeEventListener('visibilitychange', onHide); window.removeEventListener('pagehide', release); document.removeEventListener('visibilitychange', tick); window.removeEventListener('online', onOnline); window.removeEventListener('storage', onStorage); };
-  }, [flush, refresh, release, readBox, writeBox, boxKey]);
+    return () => { clearInterval(iv); document.removeEventListener('visibilitychange', onHide); window.removeEventListener('pagehide', release); document.removeEventListener('visibilitychange', tick); window.removeEventListener('online', onOnline); window.removeEventListener('storage', onStorage); window.removeEventListener('pageshow', tick); };
+  }, [flush, refresh, release, readBox, catchUp, boxKey]);
 
   const view = useMemo(() => {
     let l: Lists = { entries: data.entries, comments: data.comments };
@@ -806,7 +835,7 @@ function EntrySheet({ initial, initialDogs, isNew, store, me, onSave, onDelete, 
   const meds = dogObj ? parseMeds(dogObj).map(m => m.name) : [];
   const shift = (min: number) => set({ timestamp: new Date(Date.now() - min * 60000).toISOString() });
   const valid = dogSel.length > 0 && (!['weight', 'temp'].includes(e.type) || e.amount !== '');
-  const title = e.type === 'custom' ? e.detail || 'Custom' : TYPE_INFO[e.type].label;
+  const title = e.type === 'custom' ? e.detail || 'Custom' : TYPE_INFO[e.type]?.label || e.type;
 
   const save = () => {
     if (!valid) return;

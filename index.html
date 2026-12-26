@@ -490,7 +490,7 @@ function saveCache(k, d) {
 }
 function mergeList(current, base, next, keyOf) {
     const has = (l, x) => l.some(y => keyOf(y) === keyOf(x));
-    return [...current.filter(x => !has(base, x) || has(next, x)), ...next.filter(x => !has(base, x) && !has(current, x))];
+    return [...next.filter(x => !has(base, x) || has(current, x)), ...current.filter(x => !has(base, x) && !has(next, x))];
 }
 const changedKeys = (a, b) => [...new Set([...Object.keys(a), ...Object.keys(b)])]
     .filter(k => !['id', '_pending', 'created_at', 'updated_at'].includes(k) && (a[k] ?? '') !== (b[k] ?? ''));
@@ -901,26 +901,42 @@ function opIds(op) {
     }
 }
 const usable = (es) => es.map(e => isNaN(ts(e)) && e.created_at ? { ...e, timestamp: e.created_at } : e).filter(e => !isNaN(ts(e)));
+const validOps = (x) => !Array.isArray(x) ? [] : x.filter(o => o && (o.kind === 'add' ? Array.isArray(o.entries) && o.entries.every((e) => e?.id) : o.kind === 'update' ? o.entry?.id
+    : o.kind === 'comment' ? o.comment?.id : (o.kind === 'delete' || o.kind === 'uncomment') && o.id));
 const EMPTY = { dogs: [], people: ['Grant', 'Cass'], entries: [], comments: [], types: [], sheetUrl: '' };
 function useStore(cfg) {
     const key = cfg.demo ? 'demo2' : cfg.url.slice(-24);
     const backend = (0, react_1.useMemo)(() => cfg.demo ? new DemoBackend() : new RemoteBackend(cfg.url, cfg.pin), [cfg]);
-    const [data, setData] = (0, react_1.useState)(() => ({ ...EMPTY, ...(lsGet(`pup.cache.${key}`) || {}) }));
-    const boxKey = `pup.outbox.${key}`, cacheKey = `pup.cache.${key}`, leaseKey = `pup.sending.${key}`;
-    const [outbox, setOutbox] = (0, react_1.useState)(() => (lsGet(boxKey) || []).map((op, i) => op.oid ? op : { ...op, oid: 'old-' + i }));
+    const [data, setData] = (0, react_1.useState)(() => {
+        const d = { ...EMPTY, ...(lsGet(`pup.cache.${key}`) || {}) };
+        for (const k of ['dogs', 'people', 'entries', 'comments', 'types'])
+            if (!Array.isArray(d[k]))
+                d[k] = EMPTY[k];
+        return d;
+    });
+    const boxKey = `pup.waiting.${key}`, oldBoxKey = `pup.outbox.${key}`, cacheKey = `pup.cache.${key}`, leaseKey = `pup.sending.${key}`;
+    const [outbox, setOutbox] = (0, react_1.useState)(() => validOps(lsGet(boxKey)));
     const [status, setStatus] = (0, react_1.useState)('idle');
     const [lastSync, setLastSync] = (0, react_1.useState)(0);
     const [loaded, setLoaded] = (0, react_1.useState)(() => Boolean(lsGet(cacheKey)));
     const outboxRef = (0, react_1.useRef)(outbox);
     const boxSaved = (0, react_1.useRef)(true);
+    const kept = (0, react_1.useRef)(new Set());
     const flushing = (0, react_1.useRef)(false);
     const changes = (0, react_1.useRef)(0);
     const asked = (0, react_1.useRef)(0);
     const api = (0, react_1.useRef)(1);
     const me = (0, react_1.useMemo)(uid, []);
     (0, react_1.useEffect)(() => { saveCache(cacheKey, data); }, [data, cacheKey]);
-    const readBox = (0, react_1.useCallback)(() => boxSaved.current ? (lsGet(boxKey) || []) : outboxRef.current, [boxKey]);
+    const dropped = (0, react_1.useRef)(new Set());
+    const readBox = (0, react_1.useCallback)(() => {
+        const list = validOps(lsGet(boxKey)).filter(o => !dropped.current.has(o.oid));
+        return boxSaved.current ? list : [...list, ...outboxRef.current.filter(o => !kept.current.has(o.oid))];
+    }, [boxKey]);
     const writeBox = (0, react_1.useCallback)((ops) => {
+        const ids = new Set(ops.map(o => o.oid));
+        readBox().forEach(o => { if (!ids.has(o.oid))
+            dropped.current.add(o.oid); });
         outboxRef.current = ops;
         boxSaved.current = lsSet(boxKey, ops);
         if (!boxSaved.current) {
@@ -930,8 +946,37 @@ function useStore(cfg) {
             catch { }
             boxSaved.current = lsSet(boxKey, ops);
         }
+        if (boxSaved.current)
+            kept.current = ids;
         setOutbox(ops);
-    }, [boxKey, cacheKey]);
+    }, [boxKey, cacheKey, readBox]);
+    const catchUp = (0, react_1.useCallback)(() => {
+        const old = validOps(lsGet(oldBoxKey));
+        if (old.length) {
+            writeBox([...readBox(), ...old.map(o => ({ ...o, oid: uid() }))]);
+            if (boxSaved.current) {
+                try {
+                    localStorage.removeItem(oldBoxKey);
+                }
+                catch { }
+            }
+            changes.current++;
+        }
+        const now = readBox(), left = new Set(now.map(o => o.oid));
+        const sent = outboxRef.current.filter(o => !left.has(o.oid));
+        if (!sent.length && now.length === outboxRef.current.length)
+            return;
+        changes.current++;
+        if (sent.length)
+            setData(d => { let l = { entries: d.entries, comments: d.comments }; sent.forEach(o => { l = applyOp(l, o, false); }); return { ...d, ...l }; });
+        if (boxSaved.current) {
+            outboxRef.current = now;
+            kept.current = left;
+            setOutbox(now);
+        }
+        else
+            writeBox(now);
+    }, [oldBoxKey, readBox, writeBox]);
     const handleErr = (e) => {
         const code = e?.code || 'error';
         setStatus(code === 'offline' ? 'offline' : code === 'bad_pin' ? 'bad_pin' : 'error');
@@ -999,7 +1044,7 @@ function useStore(cfg) {
                     entry = { ...now, ...patch };
                 }
             }
-            await backend.call('update', { entry, fields: op.fields });
+            await backend.call('update', { entry, fields: op.fields, op: op.oid });
         }
         else if (op.kind === 'delete')
             await backend.call('delete', { id: op.id });
@@ -1019,7 +1064,7 @@ function useStore(cfg) {
         const stuck = new Set();
         try {
             for (;;) {
-                const op = readBox().find(o => !opIds(o).some(id => stuck.has(id)));
+                const op = readBox().find(o => o.kind === 'delete' || o.kind === 'uncomment' ? !stuck.has('del ' + o.id) : !opIds(o).some(id => stuck.has(id)));
                 if (!op)
                     break;
                 if (!await claim()) {
@@ -1034,12 +1079,19 @@ function useStore(cfg) {
                     if (['offline', 'bad_response', 'bad_pin'].includes(code) || /lock timeout|timed out|too many times|quota/i.test(code))
                         throw e;
                     refused = e;
-                    opIds(op).forEach(id => stuck.add(id));
+                    opIds(op).forEach(id => stuck.add(op.kind === 'delete' || op.kind === 'uncomment' ? 'del ' + id : id));
                     continue;
                 }
                 changes.current++;
                 setData(d => ({ ...d, ...applyOp({ entries: d.entries, comments: d.comments }, op, false) }));
-                writeBox(readBox().filter(o => o.oid !== op.oid));
+                let rest = readBox().filter(o => o.oid !== op.oid);
+                if ((op.kind === 'delete' || op.kind === 'uncomment') && stuck.has(op.id)) {
+                    rest = rest.filter(o => o.kind === 'add' || o.kind === 'delete' || !opIds(o).includes(op.id))
+                        .map(o => o.kind === 'add' ? { ...o, entries: o.entries.filter(e => e.id !== op.id) } : o).filter(o => o.kind !== 'add' || o.entries.length);
+                    if (!rest.some(o => opIds(o).some(id => stuck.has(id))))
+                        refused = null;
+                }
+                writeBox(rest);
             }
             flushing.current = false;
             release();
@@ -1061,37 +1113,30 @@ function useStore(cfg) {
         setTimeout(flush, 0);
     }, [flush, readBox, writeBox]);
     (0, react_1.useEffect)(() => {
-        if (readBox().some(o => !o.oid))
-            writeBox(outboxRef.current);
-        if (outboxRef.current.length)
+        kept.current = new Set(outboxRef.current.map(o => o.oid));
+        catchUp();
+        if (readBox().length)
             flush();
         else
             refresh();
         const tick = () => { if (document.visibilityState === 'visible') {
+            catchUp();
             readBox().length ? flush() : refresh();
         } };
         const iv = setInterval(tick, 45000);
-        const onOnline = () => flush();
+        const onOnline = () => { catchUp(); flush(); };
         const onHide = () => { if (document.visibilityState !== 'visible')
             release(); };
-        const onStorage = (ev) => {
-            if (ev.key !== boxKey)
-                return;
-            const now = (lsGet(boxKey) || []), left = new Set(now.map(o => o.oid));
-            const sent = outboxRef.current.filter(o => !left.has(o.oid));
-            changes.current++;
-            if (sent.length)
-                setData(d => { let l = { entries: d.entries, comments: d.comments }; sent.forEach(o => { l = applyOp(l, o, false); }); return { ...d, ...l }; });
-            outboxRef.current = now;
-            setOutbox(now);
-        };
+        const onStorage = (ev) => { if (ev.key === boxKey)
+            catchUp(); };
+        window.addEventListener('pageshow', tick);
         document.addEventListener('visibilitychange', tick);
         document.addEventListener('visibilitychange', onHide);
         window.addEventListener('pagehide', release);
         window.addEventListener('online', onOnline);
         window.addEventListener('storage', onStorage);
-        return () => { clearInterval(iv); document.removeEventListener('visibilitychange', onHide); window.removeEventListener('pagehide', release); document.removeEventListener('visibilitychange', tick); window.removeEventListener('online', onOnline); window.removeEventListener('storage', onStorage); };
-    }, [flush, refresh, release, readBox, writeBox, boxKey]);
+        return () => { clearInterval(iv); document.removeEventListener('visibilitychange', onHide); window.removeEventListener('pagehide', release); document.removeEventListener('visibilitychange', tick); window.removeEventListener('online', onOnline); window.removeEventListener('storage', onStorage); window.removeEventListener('pageshow', tick); };
+    }, [flush, refresh, release, readBox, catchUp, boxKey]);
     const view = (0, react_1.useMemo)(() => {
         let l = { entries: data.entries, comments: data.comments };
         for (const op of outbox)
@@ -1303,7 +1348,7 @@ function EntrySheet({ initial, initialDogs, isNew, store, me, onSave, onDelete, 
     const meds = dogObj ? parseMeds(dogObj).map(m => m.name) : [];
     const shift = (min) => set({ timestamp: new Date(Date.now() - min * 60000).toISOString() });
     const valid = dogSel.length > 0 && (!['weight', 'temp'].includes(e.type) || e.amount !== '');
-    const title = e.type === 'custom' ? e.detail || 'Custom' : TYPE_INFO[e.type].label;
+    const title = e.type === 'custom' ? e.detail || 'Custom' : TYPE_INFO[e.type]?.label || e.type;
     const save = () => {
         if (!valid)
             return;

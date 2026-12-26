@@ -72,7 +72,7 @@ function handle_(req) {
         result = withLock_(function () { return { entries: addEntries_(ss, req.entries || []) }; });
         break;
       case 'update':
-        result = withLock_(function () { return { entry: updateEntry_(ss, req.entry, req.fields) }; });
+        result = withLock_(function () { return { entry: updateEntry_(ss, req.entry, req.fields, req.op) }; });
         break;
       case 'delete':
         result = withLock_(function () { return { deleted: deleteEntry_(ss, req.id) }; });
@@ -119,10 +119,13 @@ function withLock_(fn) {
   try {
     return fn();
   } finally {
-    // Sheets holds writes back until the script ends. Without this, the next phone in line can
-    // read the Log before this write lands, pick the same empty row, and one entry is lost.
-    SpreadsheetApp.flush();
-    lock.releaseLock();
+    try {
+      // Sheets holds writes back until the script ends. Without this, the next phone in line can
+      // read the Log before this write lands, pick the same empty row, and one entry is lost.
+      SpreadsheetApp.flush();
+    } finally {
+      lock.releaseLock();
+    }
   }
 }
 
@@ -137,6 +140,30 @@ function sheet_(ss, name, header) {
   if (!sh) throw new Error('Missing tab: ' + name);
   if (header) ensureHeader_(sh, header);
   return sh;
+}
+
+/* Small things to remember between requests (kept with the script, not in the Sheet). */
+function recall_(key, fallback) {
+  try { return JSON.parse(PropertiesService.getScriptProperties().getProperty(key)) || fallback; } catch (e) { return fallback; }
+}
+function remember_(key, value) { PropertiesService.getScriptProperties().setProperty(key, JSON.stringify(value)); }
+
+/** A phone that never heard back sends its entry again. If someone deleted it in between, it must stay deleted. */
+function noteDeleted_(id) {
+  if (!id) return;
+  var ids = recall_('DELETED_IDS', []).filter(function (x) { return x !== String(id); });
+  ids.push(String(id));
+  remember_('DELETED_IDS', ids.slice(-180));
+}
+function wasDeleted_(id) { return recall_('DELETED_IDS', []).indexOf(String(id)) >= 0; }
+
+/** An entry logged under a dog's old name, before that phone heard about the new one, belongs to the renamed dog. */
+function currentDog_(ss, name) {
+  var map = recall_('DOG_RENAMES', {});
+  if (!name || !map[name]) return name;
+  var names = readDogs_(ss).map(function (d) { return d.name; });
+  for (var i = 0; i < 10 && names.indexOf(name) < 0 && map[name]; i++) name = map[name];
+  return name;
 }
 
 /** Adds header columns that are missing (for example after an upgrade adds a column). */
@@ -173,9 +200,9 @@ function peopleList_(settings) {
 function mergeList_(current, base, next, keyOf) {
   if (!base) return next;
   var has = function (list, k) { return list.some(function (x) { return keyOf(x) === k; }); };
-  var out = current.filter(function (x) { return !has(base, keyOf(x)) || has(next, keyOf(x)); });
-  next.forEach(function (x) { if (!has(base, keyOf(x)) && !has(out, keyOf(x))) out.push(x); });
-  return out;
+  // This phone's order first, minus what the other phone removed; then what the other phone added.
+  return next.filter(function (x) { return !has(base, keyOf(x)) || has(current, keyOf(x)); })
+    .concat(current.filter(function (x) { return !has(base, keyOf(x)) && !has(next, keyOf(x)); }));
 }
 
 function savePeople_(ss, people, base) {
@@ -222,16 +249,24 @@ function saveDog_(ss, dog, originalName, fields) {
   var names = last >= 2 ? sh.getRange(2, 1, last - 1, 1).getValues().map(function (r) { return String(r[0]); }) : [];
   var taken = names.indexOf(String(dog.name));
   var idx = originalName ? names.indexOf(String(originalName)) : -1;
+  // The rename did work, but the phone never heard back and tried again.
+  if (originalName && idx < 0 && taken >= 0 && recall_('DOG_RENAMES', {})[originalName] === dog.name) idx = taken;
   if (taken >= 0 && taken !== idx) throw new Error('dog_exists');
   if (originalName && idx < 0) throw new Error('dog_missing');
   if (idx >= 0) {
     if (fields) {
       // Only touch what was edited; the rest may have changed on the other phone.
-      var now = sh.getRange(idx + 2, 1, 1, row.length).getDisplayValues()[0];
-      row = DOG_COLS.map(function (c, i) { return fields.indexOf(c) >= 0 ? row[i] : safeText_(now[i]); });
+      DOG_COLS.forEach(function (c, i) { if (fields.indexOf(c) >= 0) sh.getRange(idx + 2, i + 1).setValue(row[i]); });
+    } else {
+      sh.getRange(idx + 2, 1, 1, row.length).setValues([row]);
     }
-    sh.getRange(idx + 2, 1, 1, row.length).setValues([row]);
-    if (originalName && originalName !== dog.name) renameDogInLog_(ss, originalName, dog.name);
+    if (originalName && originalName !== dog.name) {
+      var map = recall_('DOG_RENAMES', {});
+      map[originalName] = dog.name;
+      delete map[dog.name];
+      remember_('DOG_RENAMES', map);
+      renameDogInLog_(ss, originalName, dog.name);
+    }
   } else {
     sh.appendRow(row);
   }
@@ -306,13 +341,14 @@ function addEntries_(ss, entries) {
   var sh = sheet_(ss, LOG_SHEET, COLS);
   var existing = {};
   readRows_(sh, 1).forEach(function (r) { existing[String(r[0])] = true; });
-  var fresh = entries.filter(function (e) { return e && e.id && !existing[String(e.id)]; });
+  var fresh = entries.filter(function (e) { return e && e.id && !existing[String(e.id)] && !wasDeleted_(e.id); });
+  fresh.forEach(function (e) { e.dog = currentDog_(ss, e.dog); });
   if (!fresh.length) return [];
   appendRows_(sh, fresh.map(function (e) { return toRow_(e, null); }), COLS.length);
   return fresh.map(function (e) { return e.id; });
 }
 
-function updateEntry_(ss, e, fields) {
+function updateEntry_(ss, e, fields, op) {
   var sh = sheet_(ss, LOG_SHEET, COLS);
   var row = findRow_(sh, e && e.id);
   if (row < 0) {
@@ -322,13 +358,15 @@ function updateEntry_(ss, e, fields) {
     return e;
   }
   if (fields) {
+    // Already made, but the phone never heard back. Making it again could undo a newer edit.
+    if (op && recall_('EDIT_IDS', []).indexOf(op) >= 0) return e;
     // Only touch what was edited; the rest may have changed on the other phone.
+    e.dog = currentDog_(ss, e.dog);
     var next = toRow_(e, null);
-    var now = sh.getRange(row, 1, 1, COLS.length).getValues()[0];
-    sh.getRange(row, 1, 1, COLS.length).setValues([COLS.map(function (key, i) {
-      if (key === 'updated_at' || (key !== 'id' && key !== 'created_at' && fields.indexOf(key) >= 0)) return next[i];
-      return typeof now[i] === 'string' ? safeText_(now[i]) : now[i];
-    })]);
+    COLS.forEach(function (key, i) {
+      if (key === 'updated_at' || (key !== 'id' && key !== 'created_at' && fields.indexOf(key) >= 0)) sh.getRange(row, i + 1).setValue(next[i]);
+    });
+    if (op) remember_('EDIT_IDS', recall_('EDIT_IDS', []).concat(String(op)).slice(-180));
     return e;
   }
   var created = sh.getRange(row, COLS.indexOf('created_at') + 1).getValue();
@@ -338,6 +376,7 @@ function updateEntry_(ss, e, fields) {
 
 function deleteEntry_(ss, id) {
   var sh = sheet_(ss, LOG_SHEET, COLS);
+  noteDeleted_(id);
   var row = findRow_(sh, id);
   if (row < 0) return false;
   sh.deleteRow(row);
@@ -360,7 +399,7 @@ function readComments_(ss) {
 function addComment_(ss, c) {
   if (!c || !c.id || !c.entry_id || !c.text) throw new Error('Comment needs id, entry_id and text');
   var sh = sheet_(ss, COMMENTS_SHEET, COMMENT_COLS);
-  if (findRow_(sh, c.id) > 0) return c;
+  if (findRow_(sh, c.id) > 0 || wasDeleted_(c.id)) return c;
   var ts = new Date(c.timestamp || new Date());
   appendRows_(sh, [[c.id, c.entry_id, ts, safeText_(c.author), safeText_(c.text)]], COMMENT_COLS.length);
   return c;
@@ -368,6 +407,7 @@ function addComment_(ss, c) {
 
 function deleteComment_(ss, id) {
   var sh = sheet_(ss, COMMENTS_SHEET, COMMENT_COLS);
+  noteDeleted_(id);
   var row = findRow_(sh, id);
   if (row < 0) return false;
   sh.deleteRow(row);
