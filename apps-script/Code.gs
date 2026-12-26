@@ -7,6 +7,9 @@
  * Every request must carry the PIN stored on the Settings tab.
  */
 
+// 2: edits can name just the fields that changed, so two phones never overwrite each other's.
+var API_VERSION = 2;
+
 var LOG_SHEET = 'Log';
 var DOGS_SHEET = 'Dogs';
 var SETTINGS_SHEET = 'Settings';
@@ -69,7 +72,7 @@ function handle_(req) {
         result = withLock_(function () { return { entries: addEntries_(ss, req.entries || []) }; });
         break;
       case 'update':
-        result = withLock_(function () { return { entry: updateEntry_(ss, req.entry) }; });
+        result = withLock_(function () { return { entry: updateEntry_(ss, req.entry, req.fields) }; });
         break;
       case 'delete':
         result = withLock_(function () { return { deleted: deleteEntry_(ss, req.id) }; });
@@ -84,18 +87,19 @@ function handle_(req) {
         result = { id: uploadPhoto_(req.data, req.name) };
         break;
       case 'saveDog':
-        result = withLock_(function () { return { dogs: saveDog_(ss, req.dog, req.originalName) }; });
+        result = withLock_(function () { return { dogs: saveDog_(ss, req.dog, req.originalName, req.fields) }; });
         break;
       case 'savePeople':
-        result = withLock_(function () { return { people: savePeople_(ss, req.people) }; });
+        result = withLock_(function () { return { people: savePeople_(ss, req.people, req.base) }; });
         break;
       case 'saveTypes':
-        result = withLock_(function () { return { types: saveTypes_(ss, req.types || []) }; });
+        result = withLock_(function () { return { types: saveTypes_(ss, req.types || [], req.base) }; });
         break;
       default:
         return out_({ ok: false, error: 'unknown_action' });
     }
     result.ok = true;
+    result.api = API_VERSION;
     result.serverTime = new Date().toISOString();
     return out_(result);
   } catch (err) {
@@ -115,6 +119,9 @@ function withLock_(fn) {
   try {
     return fn();
   } finally {
+    // Sheets holds writes back until the script ends. Without this, the next phone in line can
+    // read the Log before this write lands, pick the same empty row, and one entry is lost.
+    SpreadsheetApp.flush();
     lock.releaseLock();
   }
 }
@@ -159,8 +166,21 @@ function peopleList_(settings) {
   return String(settings.people || 'Grant,Cass').split(',').map(function (s) { return s.trim(); }).filter(String);
 }
 
-function savePeople_(ss, people) {
-  var list = (people || []).map(function (s) { return safeText_(String(s).trim()); }).filter(String);
+/**
+ * Applies one phone's change to a short list without undoing the other phone's.
+ * base = the list that phone was looking at, next = what it wants, current = what's in the Sheet now.
+ */
+function mergeList_(current, base, next, keyOf) {
+  if (!base) return next;
+  var has = function (list, k) { return list.some(function (x) { return keyOf(x) === k; }); };
+  var out = current.filter(function (x) { return !has(base, keyOf(x)) || has(next, keyOf(x)); });
+  next.forEach(function (x) { if (!has(base, keyOf(x)) && !has(out, keyOf(x))) out.push(x); });
+  return out;
+}
+
+function savePeople_(ss, people, base) {
+  var list = mergeList_(peopleList_(readSettings_(ss)), base, people || [], function (s) { return String(s).trim(); })
+    .map(function (s) { return safeText_(String(s).trim()); }).filter(String);
   if (!list.length) throw new Error('Need at least one person');
   var sh = sheet_(ss, SETTINGS_SHEET);
   var keys = sh.getRange(1, 1, Math.max(sh.getLastRow(), 1), 1).getValues();
@@ -194,14 +214,22 @@ function readDogs_(ss) {
     });
 }
 
-function saveDog_(ss, dog, originalName) {
+function saveDog_(ss, dog, originalName, fields) {
   if (!dog || !dog.name) throw new Error('Dog needs a name');
   var sh = sheet_(ss, DOGS_SHEET, DOG_COLS);
   var row = DOG_COLS.map(function (c) { return safeText_(dog[c] == null ? '' : String(dog[c])); });
   var last = sh.getLastRow();
   var names = last >= 2 ? sh.getRange(2, 1, last - 1, 1).getValues().map(function (r) { return String(r[0]); }) : [];
-  var idx = names.indexOf(String(originalName || dog.name));
+  var taken = names.indexOf(String(dog.name));
+  var idx = originalName ? names.indexOf(String(originalName)) : -1;
+  if (taken >= 0 && taken !== idx) throw new Error('dog_exists');
+  if (originalName && idx < 0) throw new Error('dog_missing');
   if (idx >= 0) {
+    if (fields) {
+      // Only touch what was edited; the rest may have changed on the other phone.
+      var now = sh.getRange(idx + 2, 1, 1, row.length).getDisplayValues()[0];
+      row = DOG_COLS.map(function (c, i) { return fields.indexOf(c) >= 0 ? row[i] : safeText_(now[i]); });
+    }
     sh.getRange(idx + 2, 1, 1, row.length).setValues([row]);
     if (originalName && originalName !== dog.name) renameDogInLog_(ss, originalName, dog.name);
   } else {
@@ -284,11 +312,23 @@ function addEntries_(ss, entries) {
   return fresh.map(function (e) { return e.id; });
 }
 
-function updateEntry_(ss, e) {
+function updateEntry_(ss, e, fields) {
   var sh = sheet_(ss, LOG_SHEET, COLS);
   var row = findRow_(sh, e && e.id);
   if (row < 0) {
+    // Someone deleted it while this edit was on its way. Don't bring it back.
+    if (fields) return null;
     addEntries_(ss, [e]);
+    return e;
+  }
+  if (fields) {
+    // Only touch what was edited; the rest may have changed on the other phone.
+    var next = toRow_(e, null);
+    var now = sh.getRange(row, 1, 1, COLS.length).getValues()[0];
+    sh.getRange(row, 1, 1, COLS.length).setValues([COLS.map(function (key, i) {
+      if (key === 'updated_at' || (key !== 'id' && key !== 'created_at' && fields.indexOf(key) >= 0)) return next[i];
+      return typeof now[i] === 'string' ? safeText_(now[i]) : now[i];
+    })]);
     return e;
   }
   var created = sh.getRange(row, COLS.indexOf('created_at') + 1).getValue();
@@ -343,7 +383,8 @@ function readTypes_(ss) {
   });
 }
 
-function saveTypes_(ss, types) {
+function saveTypes_(ss, types, base) {
+  types = mergeList_(readTypes_(ss), base, types, function (t) { return t && t.label; });
   var sh = sheet_(ss, TYPES_SHEET, TYPE_COLS);
   var last = sh.getLastRow();
   if (last >= 2) sh.getRange(2, 1, last - 1, TYPE_COLS.length).clearContent();

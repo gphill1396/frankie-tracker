@@ -25,6 +25,8 @@ The site is public, but it holds no data. Each phone stores the Apps Script URL 
 
 If you change `Code.gs` later, use Deploy > Manage deployments > Edit > Version: New version. That keeps the same URL.
 
+The site works with an older `Code.gs`, but only the current one stops two phones that save at the same moment from landing on the same row, so update it whenever this file changes.
+
 ## Using it
 
 - **One-tap logging.** The Today screen has big buttons: Pee, Poop, Accident, Vomit, Meal, Water, Walk, and a Sleep/Woke up button that flips with the dog's state. A tap saves it. The pop-up that follows offers one-tap details (poop firmness 1–5, what the vomit looked like, how much of the meal she ate, walk length) plus **Add details** and **Undo**. With "Both" selected, it asks which dog (or both).

@@ -22,9 +22,9 @@ interface Dog {
 interface Comment { id: string; entry_id: string; timestamp: string; author: string; text: string; _pending?: boolean; }
 interface CustomType { label: string; emoji: string; category: string; }
 interface Data { dogs: Dog[]; people: string[]; entries: Entry[]; comments: Comment[]; types: CustomType[]; sheetUrl: string; }
-type Op =
-  | { kind: 'add'; entries: Entry[] } | { kind: 'update'; entry: Entry } | { kind: 'delete'; id: string }
-  | { kind: 'comment'; comment: Comment } | { kind: 'uncomment'; id: string };
+type Op = { oid?: string } & (
+  | { kind: 'add'; entries: Entry[] } | { kind: 'update'; entry: Entry; fields?: string[] } | { kind: 'delete'; id: string }
+  | { kind: 'comment'; comment: Comment } | { kind: 'uncomment'; id: string });
 interface Config { url: string; pin: string; demo?: boolean; }
 
 // ---------- catalog ----------
@@ -115,7 +115,21 @@ const mean = (xs: number[]) => xs.length ? xs.reduce((a, b) => a + b, 0) / xs.le
 const flagList = (f: string) => f ? f.split('|').filter(Boolean) : [];
 const ts = (e: { timestamp: string }) => new Date(e.timestamp).getTime();
 const lsGet = (k: string) => { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : null; } catch { return null; } };
-const lsSet = (k: string, v: any) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* storage full or blocked */ } };
+const lsSet = (k: string, v: any): boolean => { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch { return false; /* storage full or blocked */ } };
+/** Saves the offline copy. When the phone's storage is full, keeps the newest entries instead of failing. */
+function saveCache(k: string, d: Data) {
+  if (lsSet(k, d)) return;
+  const entries = [...d.entries].sort((a, b) => ts(b) - ts(a)).slice(0, 1500);
+  const keep = new Set(entries.map(e => e.id));
+  if (!lsSet(k, { ...d, entries, comments: d.comments.filter(c => keep.has(c.entry_id)) })) { try { localStorage.removeItem(k); } catch { /* blocked */ } }
+}
+/** Applies this phone's change to a short list without undoing the other phone's (same rule as mergeList_ in Code.gs). */
+function mergeList<T>(current: T[], base: T[], next: T[], keyOf: (x: T) => string): T[] {
+  const has = (l: T[], x: T) => l.some(y => keyOf(y) === keyOf(x));
+  return [...current.filter(x => !has(base, x) || has(next, x)), ...next.filter(x => !has(base, x) && !has(current, x))];
+}
+const changedKeys = (a: any, b: any) => [...new Set([...Object.keys(a), ...Object.keys(b)])]
+  .filter(k => !['id', '_pending', 'created_at', 'updated_at'].includes(k) && (a[k] ?? '') !== (b[k] ?? ''));
 /** Share sheet if available, else clipboard, else a prompt to copy from (plain-http pages have neither API). */
 async function shareOrCopy(title: string, text: string, url?: string): Promise<'shared' | 'copied' | 'shown'> {
   const nav = navigator as any;
@@ -266,14 +280,18 @@ class ApiError extends Error { code: string; constructor(code: string) { super(c
 class RemoteBackend implements Backend {
   constructor(private url: string, private pin: string) {}
   async call(action: string, payload: any = {}) {
-    let res: Response;
+    let res: Response, json: any;
+    // Without a limit, one stalled request would hold up every later save until the app is reopened.
+    const stop = new AbortController();
+    const timer = setTimeout(() => stop.abort(), 60000);
     try {
-      res = await fetch(this.url, { method: 'POST', body: JSON.stringify({ action, pin: this.pin, ...payload }), redirect: 'follow' });
-    } catch {
-      throw new ApiError('offline');
-    }
-    let json: any;
-    try { json = await res.json(); } catch { throw new ApiError('bad_response'); }
+      try {
+        res = await fetch(this.url, { method: 'POST', body: JSON.stringify({ action, pin: this.pin, ...payload }), redirect: 'follow', signal: stop.signal });
+      } catch {
+        throw new ApiError('offline');
+      }
+      try { json = await res.json(); } catch { throw new ApiError('bad_response'); }
+    } finally { clearTimeout(timer); }
     if (!json.ok) throw new ApiError(json.error || 'error');
     return json;
   }
@@ -332,8 +350,8 @@ class DemoBackend implements Backend {
     const now = new Date().toISOString();
     const clean = (e: Entry) => { const { _pending, ...rest } = e as any; return rest as Entry; };
     switch (action) {
-      case 'bootstrap': return { ok: true, ...d };
-      case 'list': return { ok: true, entries: d.entries, comments: d.comments };
+      case 'bootstrap': return { ok: true, api: 2, ...d };
+      case 'list': return { ok: true, api: 2, entries: d.entries, comments: d.comments };
       case 'add': {
         const have = new Set(d.entries.map(e => e.id));
         (p.entries as Entry[]).forEach(e => { if (!have.has(e.id)) d.entries.push({ ...clean(e), created_at: now, updated_at: now }); });
@@ -342,7 +360,7 @@ class DemoBackend implements Backend {
       case 'update': {
         const i = d.entries.findIndex(e => e.id === p.entry.id);
         const e = { ...clean(p.entry), updated_at: now };
-        if (i >= 0) d.entries[i] = e; else d.entries.push(e);
+        if (i >= 0) d.entries[i] = e; else if (!p.fields) d.entries.push(e);
         break;
       }
       case 'delete': d.entries = d.entries.filter(e => e.id !== p.id); break;
@@ -350,7 +368,8 @@ class DemoBackend implements Backend {
       case 'deleteComment': d.comments = d.comments.filter(c => c.id !== p.id); break;
       case 'uploadPhoto': return { ok: true, id: p.data };
       case 'saveDog': {
-        const i = d.dogs.findIndex(x => x.name === (p.originalName || p.dog.name));
+        const i = d.dogs.findIndex(x => x.name === p.originalName);
+        if (d.dogs.some((x, j) => x.name === p.dog.name && j !== i)) throw new ApiError('dog_exists');
         if (i >= 0) d.dogs[i] = p.dog; else d.dogs.push(p.dog);
         if (p.originalName && p.originalName !== p.dog.name) d.entries.forEach(e => { if (e.dog === p.originalName) e.dog = p.dog.name; });
         lsSet(DEMO_KEY, d);
@@ -376,6 +395,12 @@ function applyOp(l: Lists, op: Op, pending: boolean): Lists {
     }
     case 'update': {
       const found = l.entries.some(e => e.id === op.entry.id);
+      if (op.fields) {
+        // An edit only carries the fields that changed. If the entry is gone, someone deleted it: leave it gone.
+        const patch: any = { _pending: pending };
+        op.fields.forEach(f => { patch[f] = (op.entry as any)[f]; });
+        return found ? { ...l, entries: l.entries.map(x => x.id === op.entry.id ? { ...x, ...patch } : x) } : l;
+      }
       const e = { ...op.entry, _pending: pending };
       return { ...l, entries: found ? l.entries.map(x => x.id === e.id ? e : x) : [...l.entries, e] };
     }
@@ -385,86 +410,184 @@ function applyOp(l: Lists, op: Op, pending: boolean): Lists {
   }
 }
 
+/** Which entries and follow-ups an op is about, so ops for the same one stay in order. */
+function opIds(op: Op): string[] {
+  switch (op.kind) {
+    case 'add': return op.entries.map(e => e.id);
+    case 'update': return [op.entry.id];
+    case 'comment': return [op.comment.id, op.comment.entry_id];
+    default: return [op.id];
+  }
+}
+/** Rows typed into the Sheet by hand can have a blank or unreadable time. Fall back to when the row was made. */
+const usable = (es: Entry[]) => es.map(e => isNaN(ts(e)) && e.created_at ? { ...e, timestamp: e.created_at } : e).filter(e => !isNaN(ts(e)));
+
 const EMPTY: Data = { dogs: [], people: ['Grant', 'Cass'], entries: [], comments: [], types: [], sheetUrl: '' };
 
 function useStore(cfg: Config) {
   const key = cfg.demo ? 'demo2' : cfg.url.slice(-24);
   const backend = useMemo<Backend>(() => cfg.demo ? new DemoBackend() : new RemoteBackend(cfg.url, cfg.pin), [cfg]);
   const [data, setData] = useState<Data>(() => ({ ...EMPTY, ...(lsGet(`pup.cache.${key}`) || {}) }));
-  const [outbox, setOutbox] = useState<Op[]>(() => lsGet(`pup.outbox.${key}`) || []);
+  const boxKey = `pup.outbox.${key}`, cacheKey = `pup.cache.${key}`, leaseKey = `pup.sending.${key}`;
+  const [outbox, setOutbox] = useState<Op[]>(() => ((lsGet(boxKey) || []) as Op[]).map((op, i) => op.oid ? op : { ...op, oid: 'old-' + i }));
   const [status, setStatus] = useState<SyncStatus>('idle');
   const [lastSync, setLastSync] = useState<number>(0);
-  const [loaded, setLoaded] = useState<boolean>(() => Boolean(lsGet(`pup.cache.${key}`)));
+  const [loaded, setLoaded] = useState<boolean>(() => Boolean(lsGet(cacheKey)));
   const outboxRef = useRef(outbox);
+  const boxSaved = useRef(true);   // false while the phone's storage refuses writes, so the copy in memory counts
   const flushing = useRef(false);
-  const booted = useRef(false);
+  const changes = useRef(0);       // goes up with every change made here, so a slower, older answer can be ignored
+  const asked = useRef(0);
+  const api = useRef(1);           // 2 once the script in the Sheet understands "only these fields changed"
+  const me = useMemo(uid, []);
 
-  useEffect(() => { outboxRef.current = outbox; lsSet(`pup.outbox.${key}`, outbox); }, [outbox, key]);
-  useEffect(() => { lsSet(`pup.cache.${key}`, data); }, [data, key]);
+  useEffect(() => { saveCache(cacheKey, data); }, [data, cacheKey]);
+
+  // The waiting list lives in storage, not in this tab: every open tab adds to and sends from the same one.
+  const readBox = useCallback((): Op[] => boxSaved.current ? (lsGet(boxKey) || []) as Op[] : outboxRef.current, [boxKey]);
+  const writeBox = useCallback((ops: Op[]) => {
+    outboxRef.current = ops;
+    boxSaved.current = lsSet(boxKey, ops);
+    if (!boxSaved.current) {
+      // Unsent entries matter more than the offline copy of what's already in the Sheet.
+      try { localStorage.removeItem(cacheKey); } catch { /* blocked */ }
+      boxSaved.current = lsSet(boxKey, ops);
+    }
+    setOutbox(ops);
+  }, [boxKey, cacheKey]);
 
   const handleErr = (e: any) => {
     const code = e?.code || 'error';
     setStatus(code === 'offline' ? 'offline' : code === 'bad_pin' ? 'bad_pin' : 'error');
   };
 
-  const refresh = useCallback(async () => {
-    if (outboxRef.current.length) return;
+  const refresh = useCallback(async (): Promise<void> => {
+    const at = changes.current, turn = ++asked.current;
     setStatus('syncing');
     try {
-      if (!booted.current) {
-        const r = await backend.call('bootstrap');
-        booted.current = true;
-        setData({ dogs: r.dogs || [], people: r.people || ['Grant', 'Cass'], entries: r.entries || [], comments: r.comments || [], types: r.types || [], sheetUrl: r.sheetUrl || '' });
-      } else {
-        const r = await backend.call('list');
-        setData(d => ({ ...d, entries: r.entries || [], comments: r.comments || [] }));
+      const r = await backend.call('bootstrap');
+      api.current = r.api || 1;
+      if (turn !== asked.current) return;                 // a newer refresh is on its way
+      if (at !== changes.current) {                       // something was logged or saved meanwhile, so this answer is out of date
+        if (flushing.current) return;                     // sending ends with its own refresh
+        return refresh();
       }
+      setData({ dogs: r.dogs || [], people: r.people || ['Grant', 'Cass'], entries: usable(r.entries || []), comments: r.comments || [], types: r.types || [], sheetUrl: r.sheetUrl || '' });
       setLoaded(true);
       setLastSync(Date.now());
       setStatus('idle');
-    } catch (e) { handleErr(e); }
+    } catch (e) { if (turn === asked.current) handleErr(e); }
+  }, [backend]);
+
+  /** Only one tab sends at a time. The claim runs out on its own if that tab is closed halfway. */
+  const claim = useCallback(async (): Promise<boolean> => {
+    const cur = lsGet(leaseKey);
+    if (cur && cur.id !== me && cur.until > Date.now() && cur.until < Date.now() + 120000) return false;
+    if (cur?.id !== me) {
+      if (!lsSet(leaseKey, { id: me, until: Date.now() + 70000 })) return true;   // no storage means no other tab shares this list
+      await new Promise(r => setTimeout(r, 30));
+      if (lsGet(leaseKey)?.id !== me) return false;
+    }
+    lsSet(leaseKey, { id: me, until: Date.now() + 70000 });
+    return true;
+  }, [leaseKey, me]);
+
+  const release = useCallback(() => {
+    if (lsGet(leaseKey)?.id === me) { try { localStorage.removeItem(leaseKey); } catch { /* blocked */ } }
+  }, [leaseKey, me]);
+
+  const send = useCallback(async (op: Op) => {
+    const strip = (e: Entry) => { const { _pending, ...rest } = e as any; return rest; };
+    if (op.kind === 'add') await backend.call('add', { entries: op.entries.map(strip) });
+    else if (op.kind === 'update') {
+      let entry = strip(op.entry);
+      if (op.fields && api.current < 2) {
+        // Older script in the Sheet: it replaces the whole row, so start from what the row says now.
+        const r = await backend.call('bootstrap');
+        api.current = r.api || 1;
+        if (api.current < 2) {
+          const now = usable(r.entries || []).find((e: Entry) => e.id === entry.id);
+          if (!now) return;
+          const patch: any = {};
+          op.fields.forEach(f => { patch[f] = entry[f]; });
+          entry = { ...now, ...patch };
+        }
+      }
+      await backend.call('update', { entry, fields: op.fields });
+    }
+    else if (op.kind === 'delete') await backend.call('delete', { id: op.id });
+    else if (op.kind === 'comment') { const { _pending, ...c } = op.comment as any; await backend.call('addComment', { comment: c }); }
+    else await backend.call('deleteComment', { id: op.id });
   }, [backend]);
 
   const flush = useCallback(async () => {
     if (flushing.current) return;
     flushing.current = true;
     setStatus('syncing');
+    let refused: any = null;
+    const stuck = new Set<string>();
     try {
-      while (outboxRef.current.length) {
-        const op = outboxRef.current[0];
-        const strip = (e: Entry) => { const { _pending, ...rest } = e as any; return rest; };
-        if (op.kind === 'add') await backend.call('add', { entries: op.entries.map(strip) });
-        else if (op.kind === 'update') await backend.call('update', { entry: strip(op.entry) });
-        else if (op.kind === 'delete') await backend.call('delete', { id: op.id });
-        else if (op.kind === 'comment') { const { _pending, ...c } = op.comment as any; await backend.call('addComment', { comment: c }); }
-        else await backend.call('deleteComment', { id: op.id });
+      for (;;) {
+        const op = readBox().find(o => !opIds(o).some(id => stuck.has(id)));
+        if (!op) break;
+        if (!await claim()) { setTimeout(() => flushRef.current(), 5000); break; }
+        try { await send(op); } catch (e: any) {
+          const code = String(e?.code || 'error');
+          if (['offline', 'bad_response', 'bad_pin'].includes(code) || /lock timeout|timed out|too many times|quota/i.test(code)) throw e;
+          // The Sheet refused this one. Keep it, and don't let it hold up everything logged after it.
+          refused = e;
+          opIds(op).forEach(id => stuck.add(id));
+          continue;
+        }
+        changes.current++;
         setData(d => ({ ...d, ...applyOp({ entries: d.entries, comments: d.comments }, op, false) }));
-        outboxRef.current = outboxRef.current.slice(1);
-        setOutbox(outboxRef.current);
+        writeBox(readBox().filter(o => o.oid !== op.oid));
       }
       flushing.current = false;
+      release();
       await refresh();
+      if (refused) handleErr(refused);
     } catch (e) {
       flushing.current = false;
+      release();
       handleErr(e);
     }
-  }, [backend, refresh]);
+  }, [refresh, readBox, writeBox, claim, release, send]);
+  const flushRef = useRef(flush);
+  flushRef.current = flush;
 
   const queue = useCallback((op: Op) => {
-    outboxRef.current = [...outboxRef.current, op];
-    setOutbox(outboxRef.current);
+    changes.current++;
+    writeBox([...readBox(), { ...op, oid: uid() }]);
     setTimeout(flush, 0);
-  }, [flush]);
+  }, [flush, readBox, writeBox]);
 
   useEffect(() => {
+    // Save the list back once: lists from before this version have no op ids yet.
+    if (readBox().some(o => !o.oid)) writeBox(outboxRef.current);
     if (outboxRef.current.length) flush(); else refresh();
-    const tick = () => { if (document.visibilityState === 'visible') { outboxRef.current.length ? flush() : refresh(); } };
+    const tick = () => { if (document.visibilityState === 'visible') { readBox().length ? flush() : refresh(); } };
     const iv = setInterval(tick, 45000);
     const onOnline = () => flush();
+    // A phone can close the app the moment it's put away. Let go of the claim so reopening it can send right away.
+    const onHide = () => { if (document.visibilityState !== 'visible') release(); };
+    const onStorage = (ev: StorageEvent) => {
+      if (ev.key !== boxKey) return;
+      // Another tab logged something or finished sending. What left the list is in the Sheet now.
+      const now = (lsGet(boxKey) || []) as Op[], left = new Set(now.map(o => o.oid));
+      const sent = outboxRef.current.filter(o => !left.has(o.oid));
+      changes.current++;
+      if (sent.length) setData(d => { let l: Lists = { entries: d.entries, comments: d.comments }; sent.forEach(o => { l = applyOp(l, o, false); }); return { ...d, ...l }; });
+      outboxRef.current = now;
+      setOutbox(now);
+    };
     document.addEventListener('visibilitychange', tick);
+    document.addEventListener('visibilitychange', onHide);
+    window.addEventListener('pagehide', release);
     window.addEventListener('online', onOnline);
-    return () => { clearInterval(iv); document.removeEventListener('visibilitychange', tick); window.removeEventListener('online', onOnline); };
-  }, [flush, refresh]);
+    window.addEventListener('storage', onStorage);
+    return () => { clearInterval(iv); document.removeEventListener('visibilitychange', onHide); window.removeEventListener('pagehide', release); document.removeEventListener('visibilitychange', tick); window.removeEventListener('online', onOnline); window.removeEventListener('storage', onStorage); };
+  }, [flush, refresh, release, readBox, writeBox, boxKey]);
 
   const view = useMemo(() => {
     let l: Lists = { entries: data.entries, comments: data.comments };
@@ -479,18 +602,50 @@ function useStore(cfg: Config) {
   return {
     ...data, ...view, status, lastSync, loaded, pending: outbox.length, demo: Boolean(cfg.demo),
     add: (es: Entry[]) => queue({ kind: 'add', entries: es }),
-    update: (e: Entry) => queue({ kind: 'update', entry: e }),
+    /** was = the entry as it looked when the edit started. Only what differs is sent. */
+    update: (e: Entry, was: Entry) => { const fields = changedKeys(e, was); if (fields.length) queue({ kind: 'update', entry: e, fields }); },
     remove: (id: string) => queue({ kind: 'delete', id }),
     comment: (c: Comment) => queue({ kind: 'comment', comment: c }),
     uncomment: (id: string) => queue({ kind: 'uncomment', id }),
-    refresh: () => (outboxRef.current.length ? flush() : refresh()),
+    refresh: () => (readBox().length ? flush() : refresh()),
     uploadPhoto: async (dataUrl: string): Promise<string> => (await backend.call('uploadPhoto', { data: dataUrl, name: `pup-${Date.now()}.jpg` })).id,
-    saveDog: async (dog: Dog, originalName?: string) => {
-      const r = await backend.call('saveDog', { dog, originalName });
-      setData(d => ({ ...d, dogs: r.dogs, entries: originalName && originalName !== dog.name ? d.entries.map(e => e.dog === originalName ? { ...e, dog: dog.name } : e) : d.entries }));
+    saveDog: async (dog: Dog, was?: Dog) => {
+      const originalName = was?.name;
+      let next = dog;
+      const fields = was && changedKeys(dog, was);
+      if (api.current < 2) {
+        // Older script in the Sheet: it replaces the whole row, so start from what the row says now.
+        const r = await backend.call('bootstrap');
+        api.current = r.api || 1;
+        const now = (r.dogs || []).find((d: Dog) => d.name === originalName);
+        if ((r.dogs || []).some((d: Dog) => d.name === dog.name && d !== now)) throw new ApiError('dog_exists');
+        if (was && !now) throw new ApiError('dog_missing');
+        if (now) { next = { ...now }; fields!.forEach(f => { (next as any)[f] = (dog as any)[f]; }); }
+      }
+      const r = await backend.call('saveDog', { dog: next, originalName, fields });
+      changes.current++;
+      const renamed = originalName && originalName !== dog.name;
+      const fix = (e: Entry) => renamed && e.dog === originalName ? { ...e, dog: dog.name } : e;
+      if (renamed) writeBox(readBox().map(o => o.kind === 'add' ? { ...o, entries: o.entries.map(fix) } : o.kind === 'update' ? { ...o, entry: fix(o.entry) } : o));
+      setData(d => ({ ...d, dogs: r.dogs, entries: d.entries.map(fix) }));
     },
-    savePeople: async (people: string[]) => { const r = await backend.call('savePeople', { people }); setData(d => ({ ...d, people: r.people })); },
-    saveTypes: async (types: CustomType[]) => { const r = await backend.call('saveTypes', { types }); setData(d => ({ ...d, types: r.types })); },
+    savePeople: async (people: string[]) => {
+      const base = data.people;
+      let next = people;
+      if (api.current < 2) { const r = await backend.call('bootstrap'); api.current = r.api || 1; next = mergeList<string>(r.people || base, base, people, x => x); }
+      const r = await backend.call('savePeople', api.current < 2 ? { people: next } : { people, base });
+      changes.current++;
+      setData(d => ({ ...d, people: r.people }));
+    },
+    saveTypes: async (types: CustomType[]): Promise<CustomType[]> => {
+      const base = data.types;
+      let next = types;
+      if (api.current < 2) { const r = await backend.call('bootstrap'); api.current = r.api || 1; next = mergeList<CustomType>(r.types || base, base, types, x => x.label); }
+      const r = await backend.call('saveTypes', api.current < 2 ? { types: next } : { types, base });
+      changes.current++;
+      setData(d => ({ ...d, types: r.types }));
+      return r.types;
+    },
   };
 }
 type Store = ReturnType<typeof useStore>;
@@ -1000,12 +1155,23 @@ function InstallBanner({ onClose }: { onClose: () => void }) {
 function TodayScreen({ store, dogFilter, quick, onQuick, onMore, openDetail, openVet }: {
   store: Store; dogFilter: string; quick: Button[]; onQuick: (b: Button) => void; onMore: () => void; openDetail: (e: Entry) => void; openVet: () => void;
 }) {
-  const [day, setDay] = useState(dayKey(new Date()));
+  // null means "today", so a phone left open overnight moves on to the new day by itself.
+  const [picked, setPicked] = useState<string | null>(null);
+  const [, force] = useState(0);
+  useEffect(() => {
+    const again = () => force(x => x + 1);
+    const iv = setInterval(again, 30000);
+    document.addEventListener('visibilitychange', again);
+    return () => { clearInterval(iv); document.removeEventListener('visibilitychange', again); };
+  }, []);
+  const today = dayKey(new Date());
+  const day = picked ?? today;
+  const setDay = (k: string) => setPicked(k === today ? null : k);
   const [tips, setTips] = useState<boolean>(() => !lsGet('pup.tipsSeen'));
   const standalone = (navigator as any).standalone === true || window.matchMedia?.('(display-mode: standalone)').matches;
   const ios = /iPhone|iPad|iPod/.test(navigator.userAgent);
   const [install, setInstall] = useState<boolean>(() => ios && !standalone && !lsGet('pup.installSeen'));
-  const isToday = day === dayKey(new Date());
+  const isToday = day === today;
   const dogs = dogFilter === 'all' ? store.dogs : store.dogs.filter(d => d.name === dogFilter);
   const dayEntries = store.entries.filter(e => dayKey(e.timestamp) === day && (dogFilter === 'all' || e.dog === dogFilter));
   const counts = useMemo(() => { const m: Record<string, number> = {}; store.comments.forEach(c => { m[c.entry_id] = (m[c.entry_id] || 0) + 1; }); return m; }, [store.comments]);
@@ -1434,7 +1600,7 @@ function DogSheet({ dog, store, onSave, onClose }: { dog: Dog; store: Store; onS
   const colors = ['#c2652a', '#3a6fb0', '#1f8a5b', '#8a4fc7', '#b8336a', '#6b6b6b'];
   return (
     <Sheet title={dog.name ? `Edit ${dog.name}` : 'Add a dog'} onClose={onClose}
-      footer={<button className="btn primary grow" disabled={!d.name || busy} onClick={async () => { setBusy(true); setErr(''); try { await onSave(d); onClose(); } catch (e: any) { setErr(e?.code === 'offline' ? 'You look offline. Try again when connected.' : 'Could not save. ' + (e?.message || '')); setBusy(false); } }}>{busy ? 'Saving…' : 'Save'}</button>}>
+      footer={<button className="btn primary grow" disabled={!d.name.trim() || busy} onClick={async () => { setBusy(true); setErr(''); try { await onSave({ ...d, name: d.name.trim() }); onClose(); } catch (e: any) { setErr(e?.code === 'offline' ? 'You look offline. Try again when connected.' : e?.code === 'dog_exists' ? `There's already a dog named ${d.name.trim()}. Pick another name, or close this and tap that dog to edit it.` : e?.code === 'dog_missing' ? 'This dog was renamed or removed on another phone. Close this and tap Sync.' : 'Could not save. ' + (e?.message || '')); setBusy(false); } }}>{busy ? 'Saving…' : 'Save'}</button>}>
       <Field label="Photo"><div className="dog-photo-row"><Avatar dog={d} size={72} /><PhotoPicker value={d.photo} onChange={id => setD({ ...d, photo: id })} upload={store.uploadPhoto} label="Choose photo" /></div></Field>
       {DOG_FIELDS.map(f => (
         <Field key={f.key} label={f.label}>
@@ -1448,7 +1614,7 @@ function DogSheet({ dog, store, onSave, onClose }: { dog: Dog; store: Store; onS
 }
 
 function TypesSheet({ store, onClose }: { store: Store; onClose: () => void }) {
-  const [list, setList] = useState<CustomType[]>(store.types);
+  const list = store.types;
   const [label, setLabel] = useState('');
   const [emoji, setEmoji] = useState('⭐');
   const [cat, setCat] = useState('Care');
@@ -1456,8 +1622,10 @@ function TypesSheet({ store, onClose }: { store: Store; onClose: () => void }) {
   const [err, setErr] = useState('');
   const save = async (next: CustomType[]) => {
     setBusy(true); setErr('');
-    try { await store.saveTypes(next); setList(next); } catch { setErr('Could not save. Check your connection.'); }
+    let ok = true;
+    try { await store.saveTypes(next); } catch { ok = false; setErr('Could not save. Check your connection.'); }
     setBusy(false);
+    return ok;
   };
   return (
     <Sheet title="Your own buttons" onClose={onClose}>
@@ -1470,14 +1638,13 @@ function TypesSheet({ store, onClose }: { store: Store; onClose: () => void }) {
       <Field label="Emoji"><Chips scroll options={['⭐', '🥩', '🧸', '🚗', '🏠', '👂', '👁️', '🧴', '🐕', '🎉', '🔔', '📦']} value={emoji} onChange={v => v && setEmoji(v)} /></Field>
       <Field label="Section"><Chips options={CATEGORIES} value={cat} onChange={v => v && setCat(v)} /></Field>
       {err && <div className="error">{err}</div>}
-      <button className="btn primary wide" disabled={!label.trim() || busy || list.some(t => t.label === label.trim())} onClick={async () => { await save([...list, { label: label.trim(), emoji, category: cat }]); setLabel(''); }}>Add button</button>
+      <button className="btn primary wide" disabled={!label.trim() || busy || list.some(t => t.label === label.trim())} onClick={async () => { if (await save([...list, { label: label.trim(), emoji, category: cat }])) setLabel(''); }}>Add button</button>
     </Sheet>
   );
 }
 
 function PackScreen({ store, me, setMe, cfg, signOut, theme, setTheme, openTypes }: { store: Store; me: string; setMe: (m: string) => void; cfg: Config; signOut: () => void; theme: string; setTheme: (t: string) => void; openTypes: () => void }) {
   const [editing, setEditing] = useState<Dog | null>(null);
-  const [editingName, setEditingName] = useState<string | undefined>();
   const [peopleText, setPeopleText] = useState(store.people.join(', '));
   const [copied, setCopied] = useState(false);
   useEffect(() => setPeopleText(store.people.join(', ')), [store.people.join(',')]);
@@ -1490,7 +1657,7 @@ function PackScreen({ store, me, setMe, cfg, signOut, theme, setTheme, openTypes
     <div className="screen">
       <h2 className="section-title">The pack</h2>
       {store.dogs.map(d => (
-        <button key={d.name} className="card dog-card" onClick={() => { setEditing({ ...blankDog, ...d }); setEditingName(d.name); }}>
+        <button key={d.name} className="card dog-card" onClick={() => setEditing({ ...blankDog, ...d })}>
           <Avatar dog={d} size={52} />
           <span className="entry-main">
             <span className="entry-title">{d.name}</span>
@@ -1500,7 +1667,7 @@ function PackScreen({ store, me, setMe, cfg, signOut, theme, setTheme, openTypes
           <span className="muted">Edit</span>
         </button>
       ))}
-      <button className="btn ghost wide" onClick={() => { setEditing(blankDog); setEditingName(undefined); }}>+ Add a dog</button>
+      <button className="btn ghost wide" onClick={() => setEditing(blankDog)}>+ Add a dog</button>
 
       <h2 className="section-title">Buttons</h2>
       <section className="card">
@@ -1537,7 +1704,7 @@ function PackScreen({ store, me, setMe, cfg, signOut, theme, setTheme, openTypes
         <button className="link-btn danger-text" onClick={signOut}>{cfg.demo ? 'Leave demo' : 'Disconnect this phone'}</button>
       </section>
 
-      {editing && <DogSheet dog={editing} store={store} onClose={() => setEditing(null)} onSave={d => store.saveDog(d, editingName)} />}
+      {editing && <DogSheet dog={editing} store={store} onClose={() => setEditing(null)} onSave={d => store.saveDog(d, editing.name ? editing : undefined)} />}
     </div>
   );
 }
@@ -1662,7 +1829,7 @@ function Main({ cfg, signOut }: { cfg: Config; signOut: () => void }) {
   const detail = detailId ? store.entries.find(e => e.id === detailId) : null;
   const saveForm = (es: Entry[]) => {
     if (form?.isNew) { store.add(es); setMsg(`Saved for ${es.map(e => e.dog).join(' & ')}`); }
-    else { store.update(es[0]); setMsg('Saved'); }
+    else { store.update(es[0], form!.entry); setMsg('Saved'); }
     setForm(null);
   };
   const openVet = () => setVet(true);
@@ -1709,7 +1876,7 @@ function Main({ cfg, signOut }: { cfg: Config; signOut: () => void }) {
       {vet && <VetSheet store={store} dogFilter={dogFilter} onClose={() => setVet(false)} />}
       {typesOpen && <TypesSheet store={store} onClose={() => setTypesOpen(false)} />}
       {logToast && toastEntries.length > 0 && !form && !who && <LogToast key={logToast.key} entries={toastEntries} chips={logToast.chips}
-        onPatch={p => toastEntries.forEach(e => store.update({ ...e, ...p }))}
+        onPatch={p => toastEntries.forEach(e => store.update({ ...e, ...p }, e))}
         onDetails={toastEntries.length === 1 ? () => { const e = toastEntries[0]; setLogToast(null); setForm({ entry: { ...e }, isNew: false }); } : undefined}
         onUndo={() => { logToast.ids.forEach(id => store.remove(id)); setLogToast(null); setMsg('Undone'); }}
         onClose={() => setLogToast(null)} />}
